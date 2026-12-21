@@ -41,3 +41,6 @@ Read `docs/UNIFIED_ZONE_AND_CURVE_SPEC.md` and implement the 4-zone Nvidium+LOD 
 
 ## Render Pipeline Implementation Contract
 Read `docs/RENDER_PIPELINE_DEEP_DIVE.md` before writing any Mixin or framebuffer code. Follow the 7-stage frame graph (RenderPearl `GlTextureView` guard, `GL_DEPTH24_STENCIL8` early-stencil masking, unified Hi-Z culling, dual draw backend, Iris startup reload guard, and depth-reprojecting composite blit).
+
+## Universal Worldgen, Structures, Cloud Shaders & 8 GB VRAM Target
+Read `docs/WORLDGEN_STRUCTURES_AND_4070_HARDWARE.md`. Implement the 3-tier worldgen pipeline (Tier 1 GPU/CPU N-sized terrain for all dimensions & datapacks like Tectonic; Tier 2 async multi-core CPU `STRUCTURE_STARTS` Jigsaw rasterizer; Tier 3 Zone 2 real-chunk swap), expose `dhDepthTex0`/`dhDepthTex1` + `dhFarPlane` for volumetric cloud shaders, enforce a strict 2.2 GB VRAM cap for 8 GB GPUs (RTX 4070 Mobile target) using off-heap Java `MemorySegment` RAM caching, and automatically route AMD/Intel GPUs to Path B.
