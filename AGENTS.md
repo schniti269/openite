@@ -44,3 +44,13 @@ Read `docs/RENDER_PIPELINE_DEEP_DIVE.md` before writing any Mixin or framebuffer
 
 ## Universal Worldgen, Structures, Cloud Shaders & 8 GB VRAM Target
 Read `docs/WORLDGEN_STRUCTURES_AND_4070_HARDWARE.md`. Implement the 3-tier worldgen pipeline (Tier 1 GPU/CPU N-sized terrain for all dimensions & datapacks like Tectonic; Tier 2 async multi-core CPU `STRUCTURE_STARTS` Jigsaw rasterizer; Tier 3 Zone 2 real-chunk swap), expose `dhDepthTex0`/`dhDepthTex1` + `dhFarPlane` for volumetric cloud shaders, enforce a strict 2.2 GB VRAM cap for 8 GB GPUs (RTX 4070 Mobile target) using off-heap Java `MemorySegment` RAM caching, and automatically route AMD/Intel GPUs to Path B.
+
+## Master Four-Pillar Spec & Pre-Built Scaffolding
+Read `docs/PILLARS_AND_DEEP_DESIGN_SPEC.md` first. Core contracts are already scaffolded in:
+- `config/LodEngineConfig.java` (5-slider unified config + 2200 MB 8 GB GPU VRAM budget)
+- `lod/BrickProvenance.java` & `lod/LodZonePolicy.java` (cold-start coarse-to-fine bootstrap, monotonic provenance, 4-zone curve)
+- `gpu/PagedQuadAllocator.java` (PagedAttention-style 2 KB quad paging)
+- `worldgen/DimensionWorldgenPipeline.java` (per-dimension 3-tier worldgen + CPU fallback + multiplayer seed-absent mode)
+- `render/BlockColorBakery.java` & `storage/DeltaBrickStore.java` (resource pack bakery + player-edit delta persistence)
+- `shaders/include/lod_common.glsl` (64-bit quad packing, `computeTargetLod`, directional shading, 4x4 Bayer dithering)
+Implement directly against these interfaces and shared GLSL contracts rather than inventing parallel types.
