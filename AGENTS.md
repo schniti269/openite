@@ -38,3 +38,6 @@ Turn this starter Fabric prototype into a working, testable **Nvidium-style GPU-
 
 ## Unified 4-Zone UX & LOD Curve Contract
 Read `docs/UNIFIED_ZONE_AND_CURVE_SPEC.md` and implement the 4-zone Nvidium+LOD architecture (`R_sim`, `R_full` hybrid Nvidium plateau with iterative refinement, `R_mid`, `R_max`), the single tunable `computeTargetLod(d, rFull, k)` curve, built-in 4x4 Bayer screen-space LOD dithering, and the 5-slider unified config.
+
+## Render Pipeline Implementation Contract
+Read `docs/RENDER_PIPELINE_DEEP_DIVE.md` before writing any Mixin or framebuffer code. Follow the 7-stage frame graph (RenderPearl `GlTextureView` guard, `GL_DEPTH24_STENCIL8` early-stencil masking, unified Hi-Z culling, dual draw backend, Iris startup reload guard, and depth-reprojecting composite blit).
