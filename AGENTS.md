@@ -1,0 +1,37 @@
+# AGENTS.md — Autonomous Build Instructions for `nvidium-lod-seedgen`
+
+Read `docs/ARCHITECTURE.md` and `docs/SCOUTED_ARCHITECTURE_THEORY.md` before writing any code.
+
+## Mission
+Turn this starter Fabric prototype into a working, testable **Nvidium-style GPU-driven LOD renderer + N-sized GPU SeedGen** mod that runs on the user's local PC (NVIDIA Turing+ GPU, Modrinth App installed) with **Fabric + Sodium + Iris Shaders** compatibility.
+
+## Phase 0: Environment & Modrinth Discovery (Mandatory First Step)
+1. Inspect the user's local Modrinth App profiles:
+   - Windows: `%APPDATA%\ModrinthApp\profiles\`
+   - Linux: `~/.config/ModrinthApp/profiles/`
+2. Identify the active Fabric + Iris profile and record:
+   - Exact Minecraft version (`26.3`, `26.4`, or `1.21.x`)
+   - Fabric Loader & Fabric API versions
+   - Installed Sodium and Iris JAR versions
+   - Installed JDK version (`java -version`)
+3. Align `gradle.properties` and `build.gradle` to that exact Modrinth profile version.
+   - If the profile uses OpenGL (MC `1.21.x` / `26.3`), build on OpenGL 4.6 Compute + `GL_NV_mesh_shader` + `glMultiDrawElementsIndirect`.
+   - If the profile uses Iris 1.12 Vulkan (MC `26.4`), verify whether OpenGL interop is available or if Vulkan `VK_EXT_mesh_shader` is required before writing rendering hooks.
+4. Confirm `./gradlew build` succeeds before starting Milestone 1.
+
+## Hard Architectural Rules
+1. **No CUDA / JNI / Native DLLs:** Use native LWJGL shaders only.
+2. **Clean-Room MIT Code:** Implement all algorithms cleanly from the specs in `docs/SCOUTED_ARCHITECTURE_THEORY.md`. Do not copy-paste code from LGPL or All-Rights-Reserved mods.
+3. **Standalone Engine:** Do not depend on Nvidium at runtime (Nvidium disables itself when Iris shaders are active).
+4. **Dual Draw Backend:**
+   - Compute generation, greedy meshing, and culling ALWAYS run on the GPU.
+   - **Path A (Shaders OFF):** `GL_NV_mesh_shader` (16 quads/workgroup, subpixel culling, subgroup compaction).
+   - **Path B (Iris Shaders ON):** Zero-VBO `glMultiDrawElementsIndirect` with `quadIndex = gl_VertexID >> 2` expansion, compatible with Iris shaderpacks.
+5. **Zero Silent Failures:** Enable `GL_KHR_debug` in dev mode and fail fast on shader compile/link errors.
+
+## Milestones (Commit After Each Passing Verification Gate)
+- **Milestone 1:** Wire `LodSeedGenClient`, `LodOctreeManager`, `ComputeTerrainPipeline`, GPU greedy mesher (`lod_mesher.comp` outputting 64-bit quads in 8 directional buckets), and Path A (`lod_mesh.mesh` + `lod_mesh.frag`). Verify visible LOD terrain at 512+ chunks with zero GL errors.
+- **Milestone 2:** Implement `lod_cull.comp` (frustum culling + directional face-bucket culling + vanilla render distance exclusion) and two-pass Hi-Z occlusion culling (`hiz.comp`). Verify draw counts drop when looking away.
+- **Milestone 3:** Implement Path B (`glMultiDrawElementsIndirect`) + Iris detection (`IrisApi`) + Reverse-Z safe uniform/depth integration. Verify toggling shaders (`K` key) in the user's Modrinth profile with zero crashes or sky overwrite.
+- **Milestone 4:** Read actual Minecraft world seed + implement `DensityFunctionCompiler` (AST-to-GLSL lowering + `ForkJoinPool` CPU fallback for modded terrain). Verify terrain alignment with real Minecraft chunks.
+- **Milestone 5:** LRU brick slot allocator, optional async Zstd disk cache, and F3 debug HUD (`NV_MESH` vs `IRIS_INDIRECT`, resident bricks, VRAM MB, pending queue).
