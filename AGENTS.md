@@ -54,3 +54,6 @@ Read `docs/PILLARS_AND_DEEP_DESIGN_SPEC.md` first. Core contracts are already sc
 - `render/BlockColorBakery.java` & `storage/DeltaBrickStore.java` (resource pack bakery + player-edit delta persistence)
 - `shaders/include/lod_common.glsl` (64-bit quad packing, `computeTargetLod`, directional shading, 4x4 Bayer dithering)
 Implement directly against these interfaces and shared GLSL contracts rather than inventing parallel types.
+
+## Technical References & Hardware Limits
+Consult `docs/AGENT_REFERENCES.md` for verified Fabric/Sodium/Iris/LWJGL/Khronos/Vulkan URLs, local `./gradlew genSources` Minecraft 26.x inspection instructions, and exact NVIDIA Ada (SM 8.9) shared-memory/register limits.
