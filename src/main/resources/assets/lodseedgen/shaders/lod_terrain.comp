@@ -1,0 +1,87 @@
+#version 460 core
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+// Packed 32-bit voxel format:
+// Bits  0..7 : Material ID (0 = air, 1 = stone, 2 = grass, 3 = snow, 4 = water, 5 = sand)
+// Bits  8..15: Packed sky/block light
+// Bits 16..31: Biome tint / metadata
+layout(std430, binding = 0) writeonly buffer VoxelPool {
+    uint voxels[];
+};
+
+uniform int uWorldSeed;
+uniform ivec3 uBrickOrigin;
+uniform int uVoxelStep;
+uniform int uBrickSlot;
+
+const uint BRICK_DIM = 32u;
+const uint BRICK_VOXELS = BRICK_DIM * BRICK_DIM * BRICK_DIM;
+
+// Fast integer hash for deterministic GPU noise
+float hash21(vec2 p, int seed) {
+    uvec2 q = uvec2(ivec2(floor(p))) ^ uvec2(uint(seed), uint(seed * 1664525 + 1013904223));
+    q *= uvec2(1597334677u, 3812015801u);
+    uint n = (q.x ^ q.y) * 1597334677u;
+    return float(n) * (1.0 / 4294967295.0);
+}
+
+float valueNoise(vec2 p, int seed) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+
+    float a = hash21(i + vec2(0.0, 0.0), seed);
+    float b = hash21(i + vec2(1.0, 0.0), seed);
+    float c = hash21(i + vec2(0.0, 1.0), seed);
+    float d = hash21(i + vec2(1.0, 1.0), seed);
+
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y) * 2.0 - 1.0;
+}
+
+float fbm2D(vec2 p, int seed) {
+    float sum = 0.0;
+    float amp = 0.5;
+    float freq = 1.0;
+    for (int i = 0; i < 5; i++) {
+        sum += amp * valueNoise(p * freq, seed + i * 97);
+        freq *= 2.03;
+        amp *= 0.5;
+    }
+    return sum;
+}
+
+uint packVoxel(uint matId, uint light, uint meta) {
+    return (matId & 0xFFu) | ((light & 0xFFu) << 8u) | ((meta & 0xFFFFu) << 16u);
+}
+
+void main() {
+    uvec3 lid = gl_GlobalInvocationID;
+    if (lid.x >= BRICK_DIM || lid.y >= BRICK_DIM || lid.z >= BRICK_DIM) {
+        return;
+    }
+
+    // N-sized world coordinate: sample once per 2^LOD blocks
+    vec3 worldPos = vec3(uBrickOrigin) + vec3(lid) * float(uVoxelStep);
+
+    float continental = fbm2D(worldPos.xz * 0.0007, uWorldSeed) * 110.0;
+    float erosion     = fbm2D(worldPos.xz * 0.0035, uWorldSeed + 4099) * 28.0;
+    float surfaceY    = 64.0 + continental + erosion;
+
+    uint matId = 0u;
+    if (worldPos.y <= surfaceY) {
+        if (worldPos.y > 135.0) {
+            matId = 3u; // Snow peak
+        } else if (worldPos.y >= surfaceY - float(uVoxelStep)) {
+            matId = (surfaceY < 66.0) ? 5u : 2u; // Sand near sea level, else grass
+        } else {
+            matId = 1u; // Stone
+        }
+    } else if (worldPos.y <= 62.0) {
+        matId = 4u; // Sea water
+    }
+
+    uint localIndex = lid.x + (lid.z * BRICK_DIM) + (lid.y * BRICK_DIM * BRICK_DIM);
+    uint globalIndex = uint(uBrickSlot) * BRICK_VOXELS + localIndex;
+    voxels[globalIndex] = packVoxel(matId, 240u, 0u);
+}

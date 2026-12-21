@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "lodseedgen",
+  "version": "${version}",
+  "name": "Nvidium-Style LOD SeedGen (Prototype)",
+  "description": "GPU-driven N-sized LOD terrain generation and mesh-shader rendering prototype for Fabric.",
+  "authors": ["schniti269"],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "dev.schniti.lodseedgen.LodSeedGenClient"
+    ]
+  },
+  "depends": {
+    "fabricloader": ">=0.20.1",
+    "minecraft": "~26.4",
+    "java": ">=25",
+    "fabric-api": "*"
+  }
+}

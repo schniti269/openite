@@ -1,0 +1,25 @@
+#version 460 core
+#extension GL_NV_mesh_shader : require
+
+layout(local_size_x = 32) in;
+layout(triangles, max_vertices = 64, max_primitives = 32) out;
+
+layout(std430, binding = 0) readonly buffer VoxelPool {
+    uint voxels[];
+};
+
+uniform mat4 uViewProj;
+
+out PerVertexData {
+    vec3 color;
+} v_out[];
+
+// Prototype mesh shader stub:
+// In the full implementation, a greedy-meshing compute pass compacts exposed voxel faces
+// into 64-bit quad descriptors, and each mesh workgroup expands up to 16 quads (64 verts, 32 tris).
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    if (tid == 0u) {
+        gl_PrimitiveCountNV = 0u;
+    }
+}
