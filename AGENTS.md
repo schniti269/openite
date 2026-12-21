@@ -35,3 +35,6 @@ Turn this starter Fabric prototype into a working, testable **Nvidium-style GPU-
 - **Milestone 3:** Implement Path B (`glMultiDrawElementsIndirect`) + Iris detection (`IrisApi`) + Reverse-Z safe uniform/depth integration. Verify toggling shaders (`K` key) in the user's Modrinth profile with zero crashes or sky overwrite.
 - **Milestone 4:** Read actual Minecraft world seed + implement `DensityFunctionCompiler` (AST-to-GLSL lowering + `ForkJoinPool` CPU fallback for modded terrain). Verify terrain alignment with real Minecraft chunks.
 - **Milestone 5:** LRU brick slot allocator, optional async Zstd disk cache, and F3 debug HUD (`NV_MESH` vs `IRIS_INDIRECT`, resident bricks, VRAM MB, pending queue).
+
+## Unified 4-Zone UX & LOD Curve Contract
+Read `docs/UNIFIED_ZONE_AND_CURVE_SPEC.md` and implement the 4-zone Nvidium+LOD architecture (`R_sim`, `R_full` hybrid Nvidium plateau with iterative refinement, `R_mid`, `R_max`), the single tunable `computeTargetLod(d, rFull, k)` curve, built-in 4x4 Bayer screen-space LOD dithering, and the 5-slider unified config.
