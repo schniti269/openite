@@ -142,6 +142,17 @@ Strict scientific discipline: **Hypothesis → Single Experiment → Measure (`C
 - **Visual Inspection Flaws Identified for Next Pass:** (1) Trees sit on a slightly regular 5-block grid (needs `±1` hash jitter), (2) upper-brick trees (`ly >= 25`) are clipped at the 32-block brick top, (3) `ForestVillage` patch (`X∈[240..288]`) sits just east of the village houses (`Struct = 0%`).
 - **Decision:** **KEEP** (Crisp white birch trunks, multi-tier canopies, and 2D crossed-quad impostors verified visually at `1.26M / 5.09M / 17.09M ch/s` & `174 FPS`!). Next: **Iteration 72 — Multi-Block Baked Village Structures + Tree Jitter & Upper-Brick Canopy Fix**!
 
+---
+
+## Iteration 72 — Multi-Material 3D Village Houses, Towers & Temples + Organic Tree Jitter & Upper-Brick Continuity
+- **Hypothesis:** Upgrading `lod_heightfield_fused.comp` with (1) Phase 3f multi-material 3D village houses (`cobblestone` foundation + `oak_planks` walls + stepped pitched `oak_log` roof + gravel/cobble paths), outposts, and temples, (2) organic `±1` deterministic jitter on `LOD 0` trees to break grid rows, and (3) upper-brick canopy continuity (`ly` up to `29`) to populate upper hillsides will improve `MountainSnow` & `CoastBay` semantic scores while preserving `>= 1.25M / 3M / 5M+ ch/s` and `174 FPS`.
+- **Measured Result (`-PsemanticBench=true` + Full-Horizon Speed Guardrail):**
+  - `MountainSnow` (`close`, `LOD 0`): **`FLIP 0.0752 -> 0.0738`**, **`PixelMAE 22.90 -> 22.39 / 255` (-0.51 MAE!)**, **`Tree 16.2% -> 15.9%`**
+  - `MountainSnow` (`close`, `LOD 2`): **`FLIP 0.0803 -> 0.0780`**, **`PixelMAE 24.56 -> 23.84 / 255` (-0.72 MAE!)**, **`Tree 17.4% -> 16.6%`**
+  - `CoastBay` (`dist`, `LOD 1 / 2 / 3`): **`15.83 -> 14.98 / 255`** (`LOD 1`), **`15.19 -> 14.35 / 255`** (`LOD 2`), **`16.90 -> 16.74 / 255`** (`LOD 3`)
+  - **Speed Guardrails:** **`LOD 0 = 1,299,826 ch/s (0.59 ms)`** | **`LOD 1 = 5,000,000 ch/s (0.61 ms)`** | **`LOD 2 = 17,204,301 ch/s (0.48 ms — NEW ALL-TIME RECORD!)`** | **`1M-block Panorama = 173–174 FPS`**, zero GL errors!
+- **Decision:** **KEEP** (Organic jittered forests, upper-hillside canopy continuity, and multi-material 3D village houses & paths verified at `1.30M / 5.00M / 17.20M ch/s` & `174 FPS`!). Next: **Iteration 73 — Sub-Block Terrain Relief (`Geo` = Red) & Final Documentation Sweep**!
+
 
 
 
