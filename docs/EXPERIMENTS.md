@@ -153,6 +153,13 @@ Strict scientific discipline: **Hypothesis → Single Experiment → Measure (`C
   - **Speed Guardrails:** **`LOD 0 = 1,299,826 ch/s (0.59 ms)`** | **`LOD 1 = 5,000,000 ch/s (0.61 ms)`** | **`LOD 2 = 17,204,301 ch/s (0.48 ms — NEW ALL-TIME RECORD!)`** | **`1M-block Panorama = 173–174 FPS`**, zero GL errors!
 - **Decision:** **KEEP** (Organic jittered forests, upper-hillside canopy continuity, and multi-material 3D village houses & paths verified at `1.30M / 5.00M / 17.20M ch/s` & `174 FPS`!). Next: **Iteration 73 — Sub-Block Terrain Relief (`Geo` = Red) & Final Documentation Sweep**!
 
+---
+
+## Iteration 73 — Full 256-Thread `17×17` 2-Block Sampling on `LOD 0` [REVERTED]
+- **Hypothesis:** Using all 256 threads in Phase 1 of `lod_heightfield_fused.comp` to evaluate a `17×17` (2-block) grid on `LOD 0` instead of `9×9` (4-block) will reduce `Geo` (Red) loss on `LOD 0`.
+- **Measured Result:** Regressed across all 3 patches (`ForestVillage close LOD 0: 23.11 -> 24.62`, `CoastBay close LOD 0: 14.48 -> 18.12`, `MountainSnow close LOD 0: 22.39 -> 48.10`). Also uncovered a harness hygiene insight: `NoiseRouterGlslCompiler` auto-calibration should always calibrate at fixed world spawn `(0, 0)` rather than the player's last saved teleport coordinates.
+- **Decision:** **REVERTED** (`git checkout -- src/`). Iteration 72 (`534db61`) remains our verified best build (`1.30M / 5.00M / 17.20M ch/s`, `173–174 FPS`, zero GL errors, rich clutter + shaped 3D multi-species trees + 2D crossed-quad impostors + multi-material 3D village structures).
+
 
 
 
