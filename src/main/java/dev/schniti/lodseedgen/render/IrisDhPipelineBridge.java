@@ -622,6 +622,7 @@ public final class IrisDhPipelineBridge {
                 flat out uint vLodMatId;
                 flat out uint vLodTintFlags;
                 out vec3 vLodTintColor;
+                out float vLodSkyLight;
 
                 vec3 lodExpandCorner(uint face, uvec3 pos, uvec2 sz, uint corner) {
                     float cu = float((corner == 1u || corner == 2u) ? 1u : 0u);
@@ -714,6 +715,7 @@ public final class IrisDhPipelineBridge {
                     vLodMatId = matId;
                     vLodTintFlags = tintFlags;
                     vLodTintColor = albedo.rgb;
+                    vLodSkyLight = clamp(float((light >> 4u) & 15u) * (1.0 / 15.0), 0.35, 1.0);
                 }
                 """;
 
@@ -730,6 +732,7 @@ public final class IrisDhPipelineBridge {
                 flat in uint vLodMatId;
                 flat in uint vLodTintFlags;
                 in vec3 vLodTintColor;
+                in float vLodSkyLight;
                 layout(std430, binding = 4) readonly buffer LodMatUvTable { vec4 lodMatUvs[]; };
                 uniform sampler2D uLodBlockAtlas;
                 uniform vec3 uLodCameraPos;
@@ -738,9 +741,9 @@ public final class IrisDhPipelineBridge {
                 uniform vec2 uLodViewportSize;
 
                 vec3 lodDistanceHeatmap(float distBlocks, float worldY) {
-                    // Log2 distance heatmap: 64m (red) -> 512m (yellow) -> 2km (green) -> 8km (cyan) -> 32km (blue) -> 131km+ (magenta)
+                    // Log2 distance heatmap: 64m (red) -> 1km (yellow) -> 8km (green) -> 64km (cyan) -> 256km (blue) -> 1M+ blocks (magenta)
                     float logD = log2(max(distBlocks, 64.0) / 64.0);
-                    float t = clamp(logD / 11.0, 0.0, 1.0);
+                    float t = clamp(logD / 14.0, 0.0, 1.0);
                     vec3 c;
                     if (t < 0.25) {
                         c = mix(vec3(0.95, 0.12, 0.08), vec3(1.00, 0.85, 0.05), t * 4.0);
@@ -819,11 +822,13 @@ public final class IrisDhPipelineBridge {
                             } else {
                                 adjusted_color = clamp(texRgb * 0.85, 0.0, 1.0);
                             }
+                            // Apply directional slope shadow + canopy/valley AO so distant mountains & forests have rich 3D relief!
+                            adjusted_color *= mix(0.54, 1.05, vLodSkyLight);
                         }
                         gbuffer_data_0.x = pack_unorm_2x8(adjusted_color.rg)""";
                 frag = gbuf0Matcher.replaceFirst(Matcher.quoteReplacement(atlasOverride));
                 frag = frag.replace("gbuffer_data_0.w = pack_unorm_2x8(light_levels);",
-                        "gbuffer_data_0.w = pack_unorm_2x8(vec2(0.0, 1.0));");
+                        "gbuffer_data_0.w = pack_unorm_2x8(vec2(0.0, vLodSkyLight));");
             }
         } else {
             frag = frag.replace("gbuffer_data.w = pack_unorm_2x8(dither_8bit(light_levels, 0.5));",

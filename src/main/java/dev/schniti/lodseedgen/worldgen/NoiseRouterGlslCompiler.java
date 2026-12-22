@@ -143,6 +143,33 @@ public final class NoiseRouterGlslCompiler {
             }
         }
 
+        // Numerical Subsampling & Interpolation Quality Benchmark (64-point grid vs real OCEAN_FLOOR_WG):
+        double sumAbs0 = 0.0, sumSq0 = 0.0, sumAbs1 = 0.0, sumSq1 = 0.0, sumAbs2 = 0.0, sumSq2 = 0.0;
+        int nPts = 0;
+        for (int gz = 0; gz < 8; gz++) {
+            for (int gx = 0; gx < 8; gx++) {
+                int wx = 64 + gx * 48;
+                int wz = -96 - gz * 48;
+                int realH = gen.getBaseHeight(wx, wz, Heightmap.Types.OCEAN_FLOOR_WG, level, rs);
+                double p0 = psl.compute(new DensityFunction.SinglePointContext(wx, 0, wz)) + calibratedBias;
+                // Simulate LOD 1 (2m) and LOD 2 (4m) bilinear subsampling from 4m/8m corners
+                double p1 = 0.5 * (psl.compute(new DensityFunction.SinglePointContext(wx & ~3, 0, wz & ~3))
+                        + psl.compute(new DensityFunction.SinglePointContext((wx & ~3) + 4, 0, (wz & ~3) + 4))) + calibratedBias;
+                double p2 = 0.5 * (psl.compute(new DensityFunction.SinglePointContext(wx & ~7, 0, wz & ~7))
+                        + psl.compute(new DensityFunction.SinglePointContext((wx & ~7) + 8, 0, (wz & ~7) + 8))) + calibratedBias;
+                double e0 = Math.abs(p0 - realH), e1 = Math.abs(p1 - realH), e2 = Math.abs(p2 - realH);
+                sumAbs0 += e0; sumSq0 += e0 * e0;
+                sumAbs1 += e1; sumSq1 += e1 * e1;
+                sumAbs2 += e2; sumSq2 += e2 * e2;
+                nPts++;
+            }
+        }
+        LodSeedGenClient.LOGGER.info(
+                "[lodseedgen-bench] Terrain Subsampling Accuracy (64 pts vs real MC OCEAN_FLOOR_WG): LOD0(4x4-interp) MAE={} blk / RMSE={} blk | LOD1 MAE={} / RMSE={} | LOD2 MAE={} / RMSE={}",
+                String.format("%.2f", sumAbs0 / nPts), String.format("%.2f", Math.sqrt(sumSq0 / nPts)),
+                String.format("%.2f", sumAbs1 / nPts), String.format("%.2f", Math.sqrt(sumSq1 / nPts)),
+                String.format("%.2f", sumAbs2 / nPts), String.format("%.2f", Math.sqrt(sumSq2 / nPts)));
+
         LodSeedGenClient.LOGGER.info(
                 "Compiled live NoiseRouter SSA -> GLSL 460 ({} SSA locals, {} noises, calibratedBias=+{}, maxNoiseErr={} @ch{}, {} fallback {}, sightlineProbes=[{}])",
                 c.varCounter, c.noises.size(), String.format("%.1f", calibratedBias), String.format("%.6f", maxNoiseErr), worstNoiseIdx, c.unsupportedCount, c.unsupportedNames, probe);

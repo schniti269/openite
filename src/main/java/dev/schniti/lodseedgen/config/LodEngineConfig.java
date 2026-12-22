@@ -23,8 +23,8 @@ public final class LodEngineConfig {
     /** Zone 2: Full 1x1x1 Nvidium hybrid plateau radius (chunks). 64 for 8 GB VRAM, 96+ for 12 GB+. */
     public int rFullChunks = 64;
 
-    /** Zone 4: Maximum GPU SeedGen horizon radius (chunks). Up to 16,384 chunks (262 km)! */
-    public int rMaxChunks = 8192;
+    /** Zone 4: Maximum GPU SeedGen horizon radius (chunks). Up to 65,536 chunks (1,048,576 blocks = 1M blocks)! */
+    public int rMaxChunks = 65536;
 
     /** Single LOD curve sharpness parameter k in [0.6, 2.0]. Lower = flatter/higher quality. */
     public float lodCurveSharpness = 1.10f;
@@ -53,7 +53,7 @@ public final class LodEngineConfig {
     public void validate() {
         rSimChunks = clamp(rSimChunks, 2, 64);
         rFullChunks = clamp(rFullChunks, Math.max(rSimChunks + 8, 32), 160);
-        rMaxChunks = clamp(rMaxChunks, Math.max(rFullChunks + 32, 256), 16384);
+        rMaxChunks = clamp(rMaxChunks, Math.max(rFullChunks + 32, 256), 65536);
         lodCurveSharpness = Math.max(0.6f, Math.min(2.0f, lodCurveSharpness));
         ditherBlendChunks = clamp(ditherBlendChunks, 0, 24);
         vramBudgetMb = clamp(vramBudgetMb, 512, 8192);

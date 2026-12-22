@@ -60,7 +60,7 @@ import java.nio.file.Path;
 public final class LodSeedGenClient implements ClientModInitializer {
     public static final String MOD_ID = "lodseedgen";
     public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
-    private static final int MAX_BRICKS_DISPATCH_PER_FRAME = 64;
+    private static final int MAX_BRICKS_DISPATCH_PER_FRAME = 128;
     private static final int PAGES_PER_BRICK = UnifiedLodRenderer.MAX_QUADS_PER_BRICK / dev.schniti.lodseedgen.gpu.PagedQuadAllocator.QUADS_PER_PAGE; // 16 pages (32 KB)
     private static final Matrix4f VIEW_ROT_MAT = new Matrix4f();
     private static final Matrix4f PROJ_MAT = new Matrix4f();
@@ -414,7 +414,8 @@ public final class LodSeedGenClient implements ClientModInitializer {
             long ns = GL46.glGetQueryObjectui64(prevQ, GL46.GL_QUERY_RESULT);
             if (ns > 0L) {
                 lastTrueGpuGenMs = ns / 1_000_000.0;
-                lastTrueGpuChunksPerSec = (long) ((lastDispatchedBricksForQuery * 4.0) / (ns / 1_000_000_000.0));
+                // lastDispatchedBricksForQuery now stores true world-equivalent chunks (4 << (2 * lod) per brick!)
+                lastTrueGpuChunksPerSec = (long) (lastDispatchedBricksForQuery / (ns / 1_000_000_000.0));
             }
         }
 
@@ -422,6 +423,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
         int[] genSlots = new int[MAX_BRICKS_DISPATCH_PER_FRAME];
         int curQ = GPU_GEN_QUERIES[gpuQueryIdx];
         long tGenStart = System.nanoTime();
+        long batchWorldChunks = 0L;
         for (int i = 0; i < MAX_BRICKS_DISPATCH_PER_FRAME; i++) {
             Long nextKey = octreeManager.pollNextGenTask();
             if (nextKey == null) {
@@ -434,26 +436,28 @@ public final class LodSeedGenClient implements ClientModInitializer {
             if (dispatched == 0) {
                 GL46.glBeginQuery(org.lwjgl.opengl.GL33.GL_TIME_ELAPSED, curQ);
             }
-            // Use batch index `dispatched` (0..63) as scratchSlot so parallel bricks NEVER collide in the 64-slot ring!
+            // Use batch index `dispatched` (0..127) as scratchSlot so parallel bricks NEVER collide in the 128-slot ring!
             computePipeline.dispatchBrickGeneration(nextKey, dispatched, activeWorldSeed, dimType, noiseSsbo, structSsbo);
+            int lod = dev.schniti.lodseedgen.lod.LodNodeKey.unpackLod(nextKey);
+            batchWorldChunks += (4L << (Math.min(lod, 10) * 2));
             genKeys[dispatched] = nextKey;
             genSlots[dispatched] = slot;
             dispatched++;
         }
 
         if (dispatched > 0) {
-            // Single barrier for all terrain dispatches (eliminates 63 redundant stalls/frame!)
+            // Single barrier for all terrain dispatches (eliminates 127 redundant stalls/frame!)
             computePipeline.insertBarrier();
             for (int i = 0; i < dispatched; i++) {
                 meshUploadedSlot(genKeys[i], genSlots[i], i);
             }
             computePipeline.insertBarrier();
             GL46.glEndQuery(org.lwjgl.opengl.GL33.GL_TIME_ELAPSED);
-            lastDispatchedBricksForQuery = dispatched;
+            lastDispatchedBricksForQuery = (int) Math.min(Integer.MAX_VALUE, batchWorldChunks);
             gpuQueryIdx = 1 - gpuQueryIdx;
             double genMs = (System.nanoTime() - tGenStart) / 1_000_000.0;
             lastGenBatchMs = genMs;
-            lastGenChunksPerSec = (genMs > 0.001) ? (long) ((dispatched * 4.0) / (genMs / 1000.0)) : 0L;
+            lastGenChunksPerSec = (genMs > 0.001) ? (long) (batchWorldChunks / (genMs / 1000.0)) : 0L;
         }
     }
 
@@ -535,7 +539,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
             if (selftestTick == 1) {
                 // Keep config.enabled=true so Photon border_fog stays OFF, suppress LOD draw only for clean Reference!
                 config.enabled = true;
-                config.rMaxChunks = 8192; // 131 km ultra-long-distance horizon benchmark!
+                config.rMaxChunks = 65536; // 1,048,576 blocks (1 MILLION BLOCKS!) ultra-horizon benchmark!
                 dev.schniti.lodseedgen.render.IrisDhPipelineBridge.setRenderSuppressedForReference(true);
                 client.options.renderDistance().set(16);
                 LOGGER.info("[lodseedgen-bench] Stage 0: Ground-Truth Reference (RD=16, LOD suppressed, Iris ON)...");

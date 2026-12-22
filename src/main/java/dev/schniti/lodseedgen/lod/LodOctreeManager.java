@@ -20,7 +20,7 @@ import java.util.function.LongConsumer;
  */
 public final class LodOctreeManager {
     public static final int SECTION_VOXELS = 32; // 32x32x32 voxel brick per LOD node
-    public static final int MAX_LOD_LEVEL = 9;   // Up to 512-block voxels (16,384-block / 1,024-chunk bricks -> 262 km horizon!)
+    public static final int MAX_LOD_LEVEL = 12;  // Up to 4096-block voxels (131,072m bricks -> 1.57M blocks / 98k chunks!)
 
     private record PendingTask(long nodeKey, float priority) {}
 
