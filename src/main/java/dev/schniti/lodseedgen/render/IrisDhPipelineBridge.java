@@ -963,20 +963,20 @@ public final class IrisDhPipelineBridge {
                                 adjusted_color = clamp(texRgb * vec3(0.92, 0.95, 0.98), 0.0, 1.0);
                             } else if (vLodMatId == 16u || vLodMatId == 17u || vLodMatId == 18u) {
                                 vec3 leafTint = (vLodMatId == 17u) ? vec3(0.38, 0.60, 0.38)
-                                              : ((vLodMatId == 18u) ? vec3(0.50, 0.65, 0.33) : biomeGrass * 0.86);
-                                adjusted_color = clamp(texRgb * leafTint * 1.18, 0.0, 1.0);
+                                              : ((vLodMatId == 18u) ? vec3(0.48, 0.62, 0.32) : biomeGrass * 0.84);
+                                adjusted_color = clamp(texRgb * leafTint * 0.96, 0.0, 1.0);
                             } else if (vLodMatId == 24u) {
                                 adjusted_color = clamp(texRgb * vec3(0.32, 0.56, 0.28), 0.0, 1.0);
                             } else {
                                 adjusted_color = clamp(texRgb * 0.96, 0.0, 1.0);
                             }
-                            // Gentle sun-independent valley AO only — let Photon's real sun/normal lighting do directional shading!
-                            adjusted_color = clamp(adjusted_color * mix(0.88, 1.0, vLodSkyLight), 0.0, 1.0);
+                            // True GPU Valley AO + Horizon Self-Shadowing modulation matching Photon's real shadow depth!
+                            adjusted_color = clamp(adjusted_color * mix(0.68, 1.0, vLodSkyLight), 0.0, 1.0);
                         }
                         gbuffer_data_0.x = pack_unorm_2x8(adjusted_color.rg)""";
                 frag = gbuf0Matcher.replaceFirst(Matcher.quoteReplacement(atlasOverride));
                 frag = frag.replace("gbuffer_data_0.w = pack_unorm_2x8(light_levels);",
-                        "gbuffer_data_0.w = pack_unorm_2x8(vec2(0.0, mix(0.92, 1.0, vLodSkyLight)));");
+                        "gbuffer_data_0.w = pack_unorm_2x8(vec2(0.0, mix(0.45, 1.0, vLodSkyLight)));");
             }
         } else {
             frag = frag.replace("gbuffer_data.w = pack_unorm_2x8(dither_8bit(light_levels, 0.5));",

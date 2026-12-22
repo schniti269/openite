@@ -170,11 +170,15 @@ public final class SemanticBenchmarkHarness {
             double sumFlip = 0.0;
             long[] classErrCount = new long[7];
 
-            // Per-Block-ID error attribution & Depth-binned statistics (0-64m, 64-128m, 128-256m, 256-512m, 512m+)
-            java.util.Map<String, double[]> blockStats = new java.util.HashMap<>(); // [px, sumMae, sumHeightErr, severePx]
+            // Per-Block-ID error attribution (with signed dR, dG, dB = LOD - Real!) + Shadow-vs-Sunlit + Depth-binned stats
+            // st = [px, sumMae, sumHeightErr, severePx, sumDR, sumDG, sumDB]
+            java.util.Map<String, double[]> blockStats = new java.util.HashMap<>();
             long[] depthPx = new long[5];
             double[] depthMaeSum = new double[5];
             double[] depthHeightErrSum = new double[5];
+            long shadowPx = 0, sunlitPx = 0;
+            double shadowMaeSum = 0.0, shadowBiasSum = 0.0;
+            double sunlitMaeSum = 0.0, sunlitBiasSum = 0.0;
 
             for (int y = 0; y < h; y++) {
                 for (int x = 0; x < w; x++) {
@@ -205,20 +209,33 @@ public final class SemanticBenchmarkHarness {
                     // Continuous inaccuracy heatmap pixel (|Real - LOD| * 4 thermal scale)
                     heatImg.setRGB(x, y, mapThermalColor(maePx));
 
-                    // Accumulate per-block-ID and depth-bin statistics for real projected blocks
+                    // Accumulate per-block-ID (including signed RGB bias LOD-Real), shadow-vs-sunlit, and depth-bin stats
                     float depth = zBuf[idx];
                     if (depth < Float.POSITIVE_INFINITY) {
+                        double dLuma = (lodLum[idx] - realLum[idx]) * 255.0;
+                        if (realLum[idx] < 0.25f) {
+                            shadowPx++;
+                            shadowMaeSum += maePx;
+                            shadowBiasSum += dLuma;
+                        } else {
+                            sunlitPx++;
+                            sunlitMaeSum += maePx;
+                            sunlitBiasSum += dLuma;
+                        }
                         int dBin = (depth < 64f) ? 0 : (depth < 128f ? 1 : (depth < 256f ? 2 : (depth < 512f ? 3 : 4)));
                         depthPx[dBin]++;
                         depthMaeSum[dBin] += maePx;
                         depthHeightErrSum[dBin] += heightErrMap[idx];
                         String bName = blockNameMap[idx];
                         if (bName != null) {
-                            double[] st = blockStats.computeIfAbsent(bName, k -> new double[4]);
+                            double[] st = blockStats.computeIfAbsent(bName, k -> new double[7]);
                             st[0] += 1.0;
                             st[1] += maePx;
                             st[2] += heightErrMap[idx];
                             if (maePx > 20.0) st[3] += 1.0;
+                            st[4] += (lR - rR);
+                            st[5] += (lG - rG);
+                            st[6] += (lB - rB);
                         }
                     }
 
@@ -307,9 +324,10 @@ public final class SemanticBenchmarkHarness {
                     .limit(6)
                     .forEach(e -> {
                         double[] st = e.getValue();
+                        double cnt = Math.max(1.0, st[0]);
                         double sharePct = (totalMaeForShare > 0.0) ? (100.0 * st[1] / totalMaeForShare) : 0.0;
-                        topBlocks.append(String.format("%s(share=%.1f%%, mae=%.1f, dH=%.1fb, px=%.0f) ",
-                                e.getKey(), sharePct, st[1] / Math.max(1.0, st[0]), st[2] / Math.max(1.0, st[0]), st[0]));
+                        topBlocks.append(String.format("%s(sh=%.1f%%, mae=%.1f, dRGB=[%+.0f,%+.0f,%+.0f], dH=%.1fb) ",
+                                e.getKey(), sharePct, st[1] / cnt, st[4] / cnt, st[5] / cnt, st[6] / cnt, st[2] / cnt));
                     });
             String[] depthLabels = {"0-64m", "64-128m", "128-256m", "256-512m", "512m+"};
             StringBuilder depthStr = new StringBuilder();
@@ -320,8 +338,18 @@ public final class SemanticBenchmarkHarness {
                 }
             }
             if (lodLevel == 0 || lodLevel == 1) {
-                LodSeedGenClient.LOGGER.info("[InaccuracyTelemetry] {} {} lod={} | TopBlocks: {} | ByDepth: {}",
-                        patch.name, mode, lodLevel, topBlocks.toString().trim(), depthStr.toString().trim());
+                LodSeedGenClient.LOGGER.info(
+                        "[InaccuracyTelemetry] {} {} lod={} | Shadow(mae={}, dL={}, px={}) Sunlit(mae={}, dL={}, px={}) | TopBlocks: {} | ByDepth: {}",
+                        patch.name, mode, lodLevel,
+                        String.format("%.1f", shadowMaeSum / Math.max(1L, shadowPx)),
+                        String.format("%+.1f", shadowBiasSum / Math.max(1L, shadowPx)),
+                        shadowPx,
+                        String.format("%.1f", sunlitMaeSum / Math.max(1L, sunlitPx)),
+                        String.format("%+.1f", sunlitBiasSum / Math.max(1L, sunlitPx)),
+                        sunlitPx,
+                        topBlocks.toString().trim(),
+                        depthStr.toString().trim()
+                );
             }
 
             LodSeedGenClient.LOGGER.info(

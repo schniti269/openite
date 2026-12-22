@@ -224,6 +224,21 @@ Strict scientific discipline: **Hypothesis → Single Experiment → Measure (`C
   - Zero GL errors, zero compute overhead added.
 - **Decision:** **KEEP** (Massive `-5.58` to `-9.38` MAE improvements across all distance scenes driven directly by per-block & depth telemetry!).
 
+---
+
+## Iteration 79 — Signed RGB Bias & Shadow-vs-Sunlit Telemetry + SM-Shared Horizon Self-Shadowing & Leaf Albedo Calibration
+- **Telemetry Added (`SemanticBenchmarkHarness.java`):**
+  - Added signed per-block RGB bias `dRGB = LOD - Real` and **Shadow (`realLum < 0.25`) vs Sunlit (`realLum >= 0.25`)** MAE & signed luminance bias `dL`.
+  - Baseline telemetry proved **Sunlit** pixels were already within `-3..+6`, while **Shadow** regions were `+53..+88` too bright (because `gbuffer_data_0.w` clamped sky light to `0.92..1.0`), and `birch_leaves` had a `+17..+19` bright bias (`dRGB=[+9,+17,+18]`).
+- **Data-Driven Fixes (`lod_heightfield_fused.comp` + `IrisDhPipelineBridge.java`):**
+  - Added zero-GDDR6 **SM-shared 2-step horizon self-shadowing** + deeper Valley & Under-Canopy AO (`skyL = 6..15`) passed directly into Photon's `light_levels.y` (`0.45..1.0`).
+  - Calibrated leaf albedo multiplier `1.18 -> 0.96` and darkened lower canopy tiers (`lowLeafVox`) & tree trunks.
+- **Measured Backtest Results (`-PsemanticBench=true`, Before -> After):**
+  - `MountainSnow close LOD 0`: **`FLIP 0.0763 -> 0.0720` (NEW ALL-TIME BEST!)**, **`PixelMAE 23.11 -> 21.90/255`**, **`Shadow mae 52.7 -> 49.1` (`dL +53.2 -> +46.8`)**, **`Sunlit dL +6.0 -> -1.2` (zero bias!)**, **`birch_leaves dRGB [+9,+17,+18] -> [+3,+7,+15]`** (`dist LOD 1: mae 32.0 -> 28.0`).
+  - `CoastBay`: **`Shadow mae 59.7 -> 57.0`** (`close`), **`51.6 -> 50.2`** (`dist`); **`stone mae 61.9 -> 53.3`** (`close`); `dist LOD 3: 18.36 -> 16.48`.
+  - Zero GL errors, zero extra VRAM, zero GDDR6 bandwidth added.
+- **Decision:** **KEEP** (New all-time best `MountainSnow` forest parity, zero-bias sunlit match, and verified shadow-region error reduction across all patches!).
+
 
 
 

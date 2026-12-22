@@ -341,8 +341,14 @@ void main() {
                             max(abs(sSurfY[lx][zU] - hC), abs(sSurfY[lx][zD] - hC)));
         float slope = maxDiff * invStep;
         float avgNb = 0.25 * (sSurfY[xL][z] + sSurfY[xR][z] + sSurfY[lx][zD] + sSurfY[lx][zU]);
-        float valleyAO = clamp(1.0 - max(0.0, avgNb - hC) * 0.04, 0.78, 1.0);
-        uint skyL = (valleyAO > 0.94) ? 15u : ((valleyAO > 0.86) ? 14u : 13u);
+        // Fast SM-shared Horizon Self-Shadowing + Valley AO (zero GDDR6 traffic, works out to 1M blocks!)
+        uint xS1 = min(lx + 2u, 31u);
+        uint xS2 = min(lx + 4u, 31u);
+        float horizonRise = max((sSurfY[xS1][z] - hC) * 0.5, (sSurfY[xS2][z] - hC) * 0.25) * invStep;
+        float selfShadow = clamp(1.0 - max(0.0, horizonRise - 0.35) * 0.42, 0.45, 1.0);
+        float valleyAO = clamp(1.0 - max(0.0, avgNb - hC) * 0.08, 0.58, 1.0);
+        float combinedSky = valleyAO * selfShadow;
+        uint skyL = uint(clamp(round(combinedSky * 15.0), 6.0, 15.0));
         uint curVox = sTopVoxel[lx][z];
         uint matId = curVox & 0xFFFFu;
         uint biomeId = (curVox >> 24u) & 0xFFu;
@@ -497,7 +503,8 @@ void main() {
                 uint leafMat  = isSpruce ? 17u : (isBirch ? 18u : 16u);
                 uint trunkMat = isBirch ? 29u : 21u;
                 uint leafVox  = packVoxel(leafMat, skyLight, biomeId);
-                uint trunkVox = packVoxel(trunkMat, max(skyLight - 0x20u, 0xA0u), biomeId);
+                uint lowLeafVox = packVoxel(leafMat, max(skyLight - 0x40u, 0x70u), biomeId);
+                uint trunkVox = packVoxel(trunkMat, max(skyLight - 0x50u, 0x60u), biomeId);
 
                 if (uVoxelStep == 1) {
                     uint th = isSpruce ? 2u : (3u + uint(spH > 0.72));
@@ -511,7 +518,7 @@ void main() {
                     int crownY = ly + 1 + int(actualTh);
                     if (crownY < 31) {
                         int lowerH = min(2, 32 - crownY);
-                        emitBoxClamped(lxTree - 1, crownY, lzTree - 1, 3, lowerH, 3, leafVox, uQuadBaseOffset, uQuadCapacity);
+                        emitBoxClamped(lxTree - 1, crownY, lzTree - 1, 3, lowerH, 3, lowLeafVox, uQuadBaseOffset, uQuadCapacity);
                         int capY = crownY + lowerH;
                         if (capY < 32) {
                             if (isSpruce) {
