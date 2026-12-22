@@ -764,25 +764,88 @@ public final class LodSeedGenClient implements ClientModInitializer {
                 pendingScreenshotName = "clinical_dist_real.png";
                 clinicalStageStart = clinicalTick + 10000;
             } else if (clinicalStageStart > clinicalTick && pendingScreenshotName == null) {
-                client.options.fov().set(70);
-                showHud = true;
-                config.enabled = true;
-                octreeManager.setForceLod(-1);
-                if (hiZCullingPipeline != null) hiZCullingPipeline.setForceLod(-1);
-                if (!chunkLossComputed && client.getSingleplayerServer() != null) {
-                    chunkLossComputed = true;
-                    var srv = client.getSingleplayerServer();
-                    srv.execute(() -> {
-                        var ow = srv.overworld();
-                        evaluateClinicalChunkLoss(ow, "PatchA_Coast", 112, 160, -144, -112);
-                        evaluateClinicalChunkLoss(ow, "PatchB_Forest", 256, 304, -240, -208);
-                        evaluateClinicalChunkLoss(ow, "PatchC_Mountain", 640, 688, -400, -368);
-                        LOGGER.info("[lodseedgen-clinical] CLINICAL_BENCHMARK_COMPLETE");
-                    });
-                } else {
-                    LOGGER.info("[lodseedgen-clinical] CLINICAL_BENCHMARK_COMPLETE");
+                clinicalStage = 8; clinicalStageStart = clinicalTick;
+            }
+        } else if (clinicalStage >= 8 && clinicalStage <= 11) {
+            // Patch B (Inland Forest/Plains: X in [256..304], Z in [-240..-208], Terrain MAE=1.89 blk, SurfaceMat=100%!)
+            p.setPos(175.0, 118.0, -170.0);
+            p.setYRot(-117.0f);
+            p.setXRot(22.0f);
+            if (clinicalStage == 8) {
+                if (elapsed == 1) {
+                    config.enabled = true;
+                    client.options.fov().set(40);
+                    client.options.renderDistance().set(2);
+                    dev.schniti.lodseedgen.render.IrisDhPipelineBridge.setRenderSuppressedForReference(false);
+                    dev.schniti.lodseedgen.render.IrisDhPipelineBridge.setClinicalClipBox(256, 304, -240, -208);
+                    octreeManager.clear();
+                    if (brickMetaTable != null) brickMetaTable.resetCount();
+                    octreeManager.setForceLod(2);
+                    if (hiZCullingPipeline != null) hiZCullingPipeline.setForceLod(2);
                 }
-                clinicalStage = 8;
+                if (elapsed == 45) {
+                    LOGGER.info("[lodseedgen-clinical] PatchB_Forest LOD 2 ready (fps={}) -> clinical_forest_lod2.png", client.getFps());
+                    pendingScreenshotName = "clinical_forest_lod2.png";
+                }
+                if (elapsed >= 50 && pendingScreenshotName == null) { clinicalStage = 9; clinicalStageStart = clinicalTick; }
+            } else if (clinicalStage == 9) {
+                if (elapsed == 1) {
+                    octreeManager.clear();
+                    if (brickMetaTable != null) brickMetaTable.resetCount();
+                    octreeManager.setForceLod(1);
+                    if (hiZCullingPipeline != null) hiZCullingPipeline.setForceLod(1);
+                }
+                if (elapsed == 45) {
+                    LOGGER.info("[lodseedgen-clinical] PatchB_Forest LOD 1 ready (fps={}) -> clinical_forest_lod1.png", client.getFps());
+                    pendingScreenshotName = "clinical_forest_lod1.png";
+                }
+                if (elapsed >= 50 && pendingScreenshotName == null) { clinicalStage = 10; clinicalStageStart = clinicalTick; }
+            } else if (clinicalStage == 10) {
+                if (elapsed == 1) {
+                    octreeManager.clear();
+                    if (brickMetaTable != null) brickMetaTable.resetCount();
+                    octreeManager.setForceLod(0);
+                    if (hiZCullingPipeline != null) hiZCullingPipeline.setForceLod(0);
+                }
+                if (elapsed == 45) {
+                    LOGGER.info("[lodseedgen-clinical] PatchB_Forest LOD 0 ready (fps={}) -> clinical_forest_lod0.png", client.getFps());
+                    pendingScreenshotName = "clinical_forest_lod0.png";
+                }
+                if (elapsed >= 50 && pendingScreenshotName == null) { clinicalStage = 11; clinicalStageStart = clinicalTick; }
+            } else if (clinicalStage == 11) {
+                if (elapsed == 1) {
+                    dev.schniti.lodseedgen.render.IrisDhPipelineBridge.clearClinicalClipBox();
+                    dev.schniti.lodseedgen.render.IrisDhPipelineBridge.setRenderSuppressedForReference(true);
+                    client.options.renderDistance().set(14);
+                }
+                boolean loaded = client.level != null
+                        && client.level.getChunkSource().hasChunk(16, -15)
+                        && client.level.getChunkSource().hasChunk(18, -14);
+                if (elapsed >= 110 && (loaded || elapsed >= 220) && pendingScreenshotName == null) {
+                    LOGGER.info("[lodseedgen-clinical] PatchB_Forest REAL Vanilla ready (fps={}, loaded={}) -> clinical_forest_real.png", client.getFps(), loaded);
+                    pendingScreenshotName = "clinical_forest_real.png";
+                    clinicalStageStart = clinicalTick + 10000;
+                } else if (clinicalStageStart > clinicalTick && pendingScreenshotName == null) {
+                    client.options.fov().set(70);
+                    showHud = true;
+                    config.enabled = true;
+                    octreeManager.setForceLod(-1);
+                    if (hiZCullingPipeline != null) hiZCullingPipeline.setForceLod(-1);
+                    if (!chunkLossComputed && client.getSingleplayerServer() != null) {
+                        chunkLossComputed = true;
+                        var srv = client.getSingleplayerServer();
+                        srv.execute(() -> {
+                            var ow = srv.overworld();
+                            evaluateClinicalChunkLoss(ow, "PatchA_Coast", 112, 160, -144, -112);
+                            evaluateClinicalChunkLoss(ow, "PatchB_Forest", 256, 304, -240, -208);
+                            evaluateClinicalChunkLoss(ow, "PatchC_Mountain", 640, 688, -400, -368);
+                            LOGGER.info("[lodseedgen-clinical] CLINICAL_BENCHMARK_COMPLETE");
+                        });
+                    } else {
+                        LOGGER.info("[lodseedgen-clinical] CLINICAL_BENCHMARK_COMPLETE");
+                    }
+                    clinicalStage = 12;
+                }
             }
         }
     }
