@@ -788,6 +788,16 @@ public final class LodSeedGenClient implements ClientModInitializer {
             gpuNoiseExtractor.uploadNoiseList(compiled.noises(), compiled.seaLevel());
             if (!computePipeline.recompileTerrainWithRouterGlsl(compiled.glslFunctions())) {
                 gpuNoiseExtractor.extractAndUpload(serverLevel);
+            } else {
+                int[] px = {120, 180, 240, 350, 500, 800};
+                int[] pz = {-125, -155, -180, -230, -300, -450};
+                StringBuilder gpuProbe = new StringBuilder();
+                for (int i = 0; i < px.length; i++) {
+                    int gy = computePipeline.probeGpuSurfaceY(px[i], pz[i], activeWorldSeed, gpuNoiseExtractor.getNoiseSsboId());
+                    if (i > 0) gpuProbe.append(", ");
+                    gpuProbe.append("(").append(px[i]).append(",").append(pz[i]).append("):gpuY=").append(gy);
+                }
+                LOGGER.info("GPU_HEIGHT_READBACK: [{}]", gpuProbe);
             }
         } catch (Throwable t) {
             LOGGER.warn("NoiseRouter GPU AST compile failed; using 5-channel GPU noise fallback: {}", t.getMessage());

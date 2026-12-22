@@ -26,13 +26,16 @@ import java.util.List;
  * at 100,000+ chunks/sec with ZERO CPU bottleneck and ZERO fake filler terrain.
  */
 public final class GpuWorldNoiseExtractor implements AutoCloseable {
-    public static final int MAX_CHANNELS = 32;
-    public static final int MAX_OCTAVES = 512;
+    public static final int MAX_CHANNELS = 64;
+    public static final int MAX_OCTAVES = 1024;
     private static final int OCTAVE_STRIDE_BYTES = (4 + 4 + 64) * Integer.BYTES; // 288 bytes/octave
-    private static final int HEADER_BYTES = (MAX_CHANNELS + 4) * 4 * Integer.BYTES; // 36 ivec4 = 576 bytes
+    private static final int HEADER_BYTES = (MAX_CHANNELS + 4) * 4 * Integer.BYTES; // 68 ivec4 = 1088 bytes
     private static final int TOTAL_BYTES = HEADER_BYTES + MAX_OCTAVES * OCTAVE_STRIDE_BYTES;
 
     private static final double NORMAL_NOISE_SECOND_INPUT_FACTOR = 1.0181268882175227;
+
+    /** Descriptor for a BlendedNoise's legacy PerlinNoise channel (exact getOctaveNoise(i) order). */
+    public record BlendedPerlinSpec(PerlinNoise perlin, int octaveCount, double scaleDiv) {}
 
     private record OctaveData(float freq, float amp, float xo, float yo, float zo, byte[] perm) {}
 
@@ -60,26 +63,33 @@ public final class GpuWorldNoiseExtractor implements AutoCloseable {
      * Uploads an arbitrary dynamic list of NormalNoise instances extracted from ANY worldgen mod's
      * NoiseRouter (Vanilla, Tectonic, Terralith, Lithosphere, Nether, End, etc.) into the GPU SSBO.
      */
-    public void uploadNoiseList(List<NormalNoise> noiseList, int seaLevel) {
+    public void uploadNoiseList(List<?> noiseList, int seaLevel) {
         if (noiseSsboId == 0 || noiseList == null) {
             return;
         }
         try {
             int numCh = Math.min(noiseList.size(), MAX_CHANNELS);
-            List<OctaveData> allOctaves = new ArrayList<>(256);
+            List<OctaveData> allOctaves = new ArrayList<>(512);
             int[] firstIdx = new int[MAX_CHANNELS];
             int[] counts = new int[MAX_CHANNELS];
 
             for (int ch = 0; ch < numCh; ch++) {
                 firstIdx[ch] = allOctaves.size();
-                extractNormalNoise(noiseList.get(ch), allOctaves);
+                Object item = noiseList.get(ch);
+                if (item instanceof NormalNoise nn) {
+                    extractNormalNoise(nn, allOctaves);
+                } else if (item instanceof BlendedPerlinSpec bps) {
+                    extractBlendedPerlin(bps.perlin(), bps.octaveCount(), bps.scaleDiv(), allOctaves);
+                } else if (item instanceof PerlinNoise pn) {
+                    extractPerlin(pn, 1.0, 1.0, allOctaves);
+                }
                 counts[ch] = allOctaves.size() - firstIdx[ch];
             }
 
             int totalOctaves = Math.min(allOctaves.size(), MAX_OCTAVES);
             ByteBuffer buf = ByteBuffer.allocateDirect(TOTAL_BYTES).order(ByteOrder.nativeOrder());
 
-            // Header: 32 channel slots + slot 32 = (hasRealNoise, seaLevel, totalOctaves, numChannels)
+            // Header: 64 channel slots + slot 64 = (hasRealNoise, seaLevel, totalOctaves, numChannels)
             for (int ch = 0; ch < MAX_CHANNELS; ch++) {
                 buf.putInt(firstIdx[ch]);
                 buf.putInt(counts[ch]);
@@ -90,7 +100,7 @@ public final class GpuWorldNoiseExtractor implements AutoCloseable {
             buf.putInt(seaLevel);
             buf.putInt(totalOctaves);
             buf.putInt(numCh);
-            for (int pad = 33; pad < 36; pad++) {
+            for (int pad = MAX_CHANNELS + 1; pad < MAX_CHANNELS + 4; pad++) {
                 buf.putInt(0); buf.putInt(0); buf.putInt(0); buf.putInt(0);
             }
 
@@ -202,6 +212,79 @@ public final class GpuWorldNoiseExtractor implements AutoCloseable {
             freq *= 2.0;
             ampScale *= 0.5;
         }
+    }
+
+    private static void extractBlendedPerlin(PerlinNoise pn, int octaveCount, double scaleDiv, List<OctaveData> out) throws ReflectiveOperationException {
+        if (pn == null) return;
+        Field pField = ImprovedNoise.class.getDeclaredField("p");
+        pField.setAccessible(true);
+        double d = 1.0;
+        for (int i = 0; i < octaveCount; i++) {
+            ImprovedNoise imp = pn.getOctaveNoise(i);
+            if (imp != null && out.size() < MAX_OCTAVES) {
+                byte[] p = (byte[]) pField.get(imp);
+                double amp = (1.0 / d) / scaleDiv;
+                out.add(new OctaveData((float) d, (float) amp, (float) imp.xo, (float) imp.yo, (float) imp.zo, p));
+            }
+            d *= 0.5;
+        }
+    }
+
+    public static double verifyNormalNoiseCpu(NormalNoise nn, double x, double y, double z) {
+        try {
+            List<OctaveData> octs = new ArrayList<>();
+            extractNormalNoise(nn, octs);
+            double sum = 0.0;
+            for (OctaveData o : octs) {
+                sum += o.amp * sampleImprovedCpu(o, x * o.freq, y * o.freq, z * o.freq);
+            }
+            return sum;
+        } catch (Throwable t) {
+            return Double.NaN;
+        }
+    }
+
+    private static final double[][] MC_GRAD = {
+            {1,1,0},{-1,1,0},{1,-1,0},{-1,-1,0},
+            {1,0,1},{-1,0,1},{1,0,-1},{-1,0,-1},
+            {0,1,1},{0,-1,1},{0,1,-1},{0,-1,-1},
+            {1,1,0},{0,-1,1},{-1,1,0},{0,-1,-1}
+    };
+
+    private static double sampleImprovedCpu(OctaveData o, double x, double y, double z) {
+        double sx = x + o.xo, sy = y + o.yo, sz = z + o.zo;
+        int ix = (int) Math.floor(sx), iy = (int) Math.floor(sy), iz = (int) Math.floor(sz);
+        double fx = sx - ix, fy = sy - iy, fz = sz - iz;
+        double u = fx*fx*fx*(fx*(fx*6-15)+10);
+        double v = fy*fy*fy*(fy*(fy*6-15)+10);
+        double w = fz*fz*fz*(fz*(fz*6-15)+10);
+        int X = ix & 255, Y = iy & 255, Z = iz & 255;
+        int A = (o.perm[X] & 255) + Y;
+        int AA = (o.perm[A & 255] & 255) + Z;
+        int AB = (o.perm[(A + 1) & 255] & 255) + Z;
+        int B = (o.perm[(X + 1) & 255] & 255) + Y;
+        int BA = (o.perm[B & 255] & 255) + Z;
+        int BB = (o.perm[(B + 1) & 255] & 255) + Z;
+        double n000 = gdot(o.perm[AA & 255], fx, fy, fz);
+        double n100 = gdot(o.perm[BA & 255], fx - 1, fy, fz);
+        double n010 = gdot(o.perm[AB & 255], fx, fy - 1, fz);
+        double n110 = gdot(o.perm[BB & 255], fx - 1, fy - 1, fz);
+        double n001 = gdot(o.perm[(AA + 1) & 255], fx, fy, fz - 1);
+        double n101 = gdot(o.perm[(BA + 1) & 255], fx - 1, fy, fz - 1);
+        double n011 = gdot(o.perm[(AB + 1) & 255], fx, fy - 1, fz - 1);
+        double n111 = gdot(o.perm[(BB + 1) & 255], fx - 1, fy - 1, fz - 1);
+        double nx00 = n000 + u * (n100 - n000);
+        double nx10 = n010 + u * (n110 - n010);
+        double nx01 = n001 + u * (n101 - n001);
+        double nx11 = n011 + u * (n111 - n011);
+        double nxy0 = nx00 + v * (nx10 - nx00);
+        double nxy1 = nx01 + v * (nx11 - nx01);
+        return nxy0 + w * (nxy1 - nxy0);
+    }
+
+    private static double gdot(byte h, double x, double y, double z) {
+        double[] g = MC_GRAD[h & 15];
+        return g[0] * x + g[1] * y + g[2] * z;
     }
 
     @Override

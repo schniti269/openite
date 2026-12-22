@@ -169,6 +169,56 @@ public final class ComputeTerrainPipeline implements AutoCloseable {
         GL43.glMemoryBarrier(GL43.GL_SHADER_STORAGE_BARRIER_BIT);
     }
 
+    /** Dispatches a single diagnostic column brick (step=4, Y=0..124) and reads back the GPU solid surface Y. */
+    public int probeGpuSurfaceY(int wx, int wz, long worldSeed, int noiseSsboId) {
+        if (terrainProgramId == 0 || voxelSsboId == 0) return -1;
+        GL46.glUseProgram(terrainProgramId);
+        GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 0, voxelSsboId);
+        if (noiseSsboId != 0) GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 1, noiseSsboId);
+        GL46.glUniform1i(uWorldSeedLoc, (int) (worldSeed ^ (worldSeed >>> 32)));
+        GL46.glUniform3i(uBrickOriginLoc, wx, 0, wz);
+        GL46.glUniform1i(uVoxelStepLoc, 8);
+        GL46.glUniform1i(uBrickSlotLoc, 0);
+        GL46.glUniform1i(uDimensionTypeLoc, 0);
+        GL46.glDispatchCompute(1, 1, 1);
+        GL46.glMemoryBarrier(GL43.GL_SHADER_STORAGE_BARRIER_BIT | GL43.GL_BUFFER_UPDATE_BARRIER_BIT);
+        int[] col = new int[32];
+        for (int ly = 0; ly < 32; ly++) {
+            long byteOffset = (long) (ly * 1024) * Integer.BYTES;
+            int[] one = new int[1];
+            GL46.glGetNamedBufferSubData(voxelSsboId, byteOffset, one);
+            col[ly] = one[0] & 0xFFFF;
+        }
+        int topSolid = -1;
+        for (int ly = 31; ly >= 0; ly--) {
+            if (col[ly] != 0 && col[ly] != 4) {
+                topSolid = ly * 8;
+                break;
+            }
+        }
+        return topSolid;
+    }
+
+    /** Reads back raw float debug values written by lod_terrain.comp when uVoxelStep == 99. */
+    public float[] probeGpuDebugFloats(int wx, int wz, int noiseSsboId) {
+        float[] out = new float[8];
+        if (terrainProgramId == 0 || voxelSsboId == 0) return out;
+        GL46.glUseProgram(terrainProgramId);
+        GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 0, voxelSsboId);
+        if (noiseSsboId != 0) GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 1, noiseSsboId);
+        GL46.glUniform1i(uWorldSeedLoc, 0);
+        GL46.glUniform3i(uBrickOriginLoc, wx, 0, wz);
+        GL46.glUniform1i(uVoxelStepLoc, 99);
+        GL46.glUniform1i(uBrickSlotLoc, 0);
+        GL46.glUniform1i(uDimensionTypeLoc, 0);
+        GL46.glDispatchCompute(1, 1, 1);
+        GL46.glMemoryBarrier(GL43.GL_SHADER_STORAGE_BARRIER_BIT | GL43.GL_BUFFER_UPDATE_BARRIER_BIT);
+        int[] raw = new int[8];
+        GL46.glGetNamedBufferSubData(voxelSsboId, 0L, raw);
+        for (int i = 0; i < 8; i++) out[i] = Float.intBitsToFloat(raw[i]);
+        return out;
+    }
+
     public int getVoxelSsboId() {
         return voxelSsboId;
     }

@@ -27,7 +27,7 @@ struct GpuNoiseOctave {
 };
 
 layout(std430, binding = 1) readonly buffer RealNoiseBuffer {
-    ivec4 noiseMeta[36];  // [0..31]=(firstIdx, count, 0, 0), [32]=(hasRealNoise, seaLevel, totalOctaves, numChannels)
+    ivec4 noiseMeta[68];  // [0..63]=(firstIdx, count, 0, 0), [64]=(hasRealNoise, seaLevel, totalOctaves, numChannels)
     GpuNoiseOctave octaves[];
 };
 
@@ -116,9 +116,9 @@ float sampleImprovedOctave(uint octIdx, float x, float y, float z) {
     return mix(nxy0, nxy1, w);
 }
 
-// Evaluates a full Minecraft NormalNoise channel in 3D (used by compiled mod-agnostic NoiseRouter AST!)
+// Evaluates a full Minecraft NormalNoise/PerlinNoise channel in 3D (used by compiled mod-agnostic NoiseRouter AST!)
 float sampleRealNoise3D(int ch, vec3 pos) {
-    if (ch < 0 || ch >= 32) return 0.0;
+    if (ch < 0 || ch >= 64) return 0.0;
     int first = noiseMeta[ch].x;
     int count = noiseMeta[ch].y;
     float sum = 0.0;
@@ -189,7 +189,7 @@ void main() {
 
     vec2 worldXZ = vec2(uBrickOrigin.xz) + vec2(gid.xz) * float(uVoxelStep);
     // Minecraft water occupies Y <= 62 (top face at Y = 63.0, flush with real ocean!)
-    float seaLevel = (noiseMeta[32].x != 0) ? float(noiseMeta[32].y - 1) : 62.0;
+    float seaLevel = (noiseMeta[64].x != 0) ? float(noiseMeta[64].y - 1) : 62.0;
     float surfaceY = seaLevel;
     float temp = 0.0;
     float humidity = 0.0;
@@ -197,10 +197,31 @@ void main() {
 
     if (uDimensionType == 0) {
 #ifdef HAS_COMPILED_NOISE_ROUTER
-        if (noiseMeta[32].x != 0) {
-            // 100% MOD-AGNOSTIC GPU-COMPILED LIVE NOISE ROUTER (Flat Topological SSA: 160 octaves ONCE per column!)
-            evalCompiledColumn(worldXZ, surfaceY, temp, humidity);
-            surfaceY = clamp(surfaceY, 2.0, 320.0);
+        if (noiseMeta[64].x != 0) {
+            // SINGLE call site to evalCompiledColumn (prevents NVIDIA GLSL double-inline register spill!).
+            // On LOD 0 (uVoxelStep == 1), only 2x2 NoiseChunk sample threads evaluate it -> 4x faster!
+            bool needEval = (uVoxelStep > 1) || ((loc.x & 1u) == 0u && (loc.z & 1u) == 0u) || loc.x == 7u || loc.z == 7u;
+            if (needEval) {
+                evalCompiledColumn(worldXZ, surfaceY, temp, humidity);
+                surfaceY = clamp(surfaceY, 2.0, 320.0);
+                sSurfaceY[loc.x][loc.z] = surfaceY;
+                sTemp[loc.x][loc.z] = temp;
+                sHumidity[loc.x][loc.z] = humidity;
+            }
+            if (uVoxelStep == 1) {
+                barrier();
+                uint x0 = (loc.x & ~1u);
+                uint z0 = (loc.z & ~1u);
+                uint x1 = min(x0 + 2u, 7u);
+                uint z1 = min(z0 + 2u, 7u);
+                float fx = (x1 > x0) ? float(loc.x - x0) / float(x1 - x0) : 0.0;
+                float fz = (z1 > z0) ? float(loc.z - z0) / float(z1 - z0) : 0.0;
+                float sy0 = mix(sSurfaceY[x0][z0], sSurfaceY[x1][z0], fx);
+                float sy1 = mix(sSurfaceY[x0][z1], sSurfaceY[x1][z1], fx);
+                surfaceY = mix(sy0, sy1, fz);
+                temp = sTemp[x0][z0];
+                humidity = sHumidity[x0][z0];
+            }
         } else {
             continents = fbm2D(worldXZ * 0.00045, uWorldSeed);
             surfaceY   = clamp(60.0 + continents * 52.0, 28.0, 118.0);
@@ -208,7 +229,7 @@ void main() {
             humidity   = fbm2D(worldXZ * 0.00050, uWorldSeed + 27193);
         }
 #else
-        if (noiseMeta[32].x != 0) {
+        if (noiseMeta[64].x != 0) {
             vec2 qxz = worldXZ * 0.25;
             continents = sampleRealNoiseChannel(0, qxz);
             float erosion    = sampleRealNoiseChannel(1, qxz);
@@ -238,11 +259,13 @@ void main() {
     float canopyMaxY = surfaceY;
     uint treeLeafMat = 0u;
     bool isTrunkCol = false;
-    if (uDimensionType == 0 && surfaceY > seaLevel + 2.0 && surfaceY < 116.0 && humidity > -0.22 && temp > -0.50 && temp < 0.68) {
+    if (uDimensionType == 0 && surfaceY > seaLevel + 2.0 && surfaceY < 116.0 && humidity > -0.18 && temp > -0.50 && temp < 0.68) {
         float cellSz = max(7.0, float(uVoxelStep) * 3.0);
         vec2 cellId = floor(worldXZ / cellSz);
         float spawnH = hash21(cellId, uWorldSeed + 991);
-        float forestDensity = clamp(0.45 + humidity * 0.45, 0.18, 0.72);
+        // Match real MC biome vegetation: sparse trees on plains (humidity < 0.05), dense canopy in forests (humidity > 0.15)
+        float forestDensity = (humidity < 0.05) ? clamp(0.06 + (humidity + 0.18) * 0.28, 0.03, 0.12)
+                                                : clamp(0.28 + humidity * 0.65, 0.25, 0.72);
         if (spawnH < forestDensity) {
             vec2 jitter = vec2(hash21(cellId + 13.7, uWorldSeed + 123), hash21(cellId + 41.3, uWorldSeed + 456));
             vec2 treeCenter = (cellId + 0.25 + 0.50 * jitter) * cellSz;
