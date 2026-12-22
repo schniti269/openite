@@ -756,7 +756,7 @@ public final class IrisDhPipelineBridge {
                         worldPos.y = 62.8889;
                     }
 
-                    uvec2 m = lodMaterials[min(matId, 1023u)];
+                    uvec2 m = lodMaterials[min(matId, 4095u)];
                     vec4 albedo = vec4(
                         float(m.x & 0xFFu),
                         float((m.x >> 8u) & 0xFFu),
@@ -764,10 +764,11 @@ public final class IrisDhPipelineBridge {
                         float((m.x >> 24u) & 0xFFu)
                     ) * (1.0 / 255.0);
                     uint tintFlags = (m.y >> 8u) & 0xFFu;
+                    uint dhMatPacked = (m.y >> 24u) & 0xFFu;
 
                     _vert_position = worldPos - uLodCameraPos;
                     _vert_normal = (matId == 25u || matId == 26u || matId == 27u || (qFlags & 2u) != 0u) ? vec3(0.0, 1.0, 0.0) : LOD_FACE_NORMALS[min(face, 5u)];
-                    dhMaterialId = lodMapDhMaterial(matId);
+                    dhMaterialId = (matId < 30u) ? lodMapDhMaterial(matId) : int(dhMatPacked);
                     _vert_tex_light_coord = vec2(0.5 / 16.0, 15.5 / 16.0);
                     vec3 vertRgb = (matId == 4u) ? (albedo.rgb * 0.69) : albedo.rgb;
                     _vert_color = (uLodDebugHighlight != 0) ? vec4(1.0, 0.96, 0.0, 1.0) : vec4(vertRgb, (matId == 4u) ? 0.85 : 1.0);
@@ -905,7 +906,7 @@ public final class IrisDhPipelineBridge {
                             }
                             bool isGrassSide = ((vLodMatId == 2u || vLodMatId == 20u) && vLodFace >= 2u);
                             uint sampleMat = isGrassSide ? 10u : vLodMatId;
-                            vec4 uvRect = lodMatUvs[min(sampleMat, 1023u)];
+                            vec4 uvRect = lodMatUvs[min(sampleMat, 4095u)];
                             vec3 texRgb = vec3(0.62);
                             float distM = length(vLodWorldPos - uLodCameraPos);
                             // Extended lush grass & wildflower clutter reach out to 480m with soft stochastic fade (240m..480m)!
@@ -986,6 +987,10 @@ public final class IrisDhPipelineBridge {
                                 adjusted_color = clamp(texRgb * leafTint * 0.96, 0.0, 1.0);
                             } else if (vLodMatId == 24u) {
                                 adjusted_color = clamp(texRgb * vec3(0.32, 0.56, 0.28), 0.0, 1.0);
+                            } else if ((vLodTintFlags & 1u) != 0u) {
+                                adjusted_color = clamp(texRgb * biomeGrass * 0.96, 0.0, 1.0);
+                            } else if ((vLodTintFlags & 2u) != 0u) {
+                                adjusted_color = clamp(texRgb * biomeFoliage * 0.96, 0.0, 1.0);
                             } else {
                                 adjusted_color = clamp(texRgb * 0.96, 0.0, 1.0);
                             }

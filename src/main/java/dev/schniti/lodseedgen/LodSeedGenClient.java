@@ -1607,6 +1607,10 @@ public final class LodSeedGenClient implements ClientModInitializer {
         }
     }
 
+    public static int getRealBlockMaterialId(net.minecraft.world.level.block.state.BlockState state) {
+        return (colorBakery != null) ? colorBakery.getMaterialId(state) : 1;
+    }
+
     public static int lookupLiveBiomeIdx(net.minecraft.world.level.biome.Biome biome) {
         return (gpuBiomeExtractor != null) ? gpuBiomeExtractor.lookupBiomeIdx(biome) : 0;
     }

@@ -186,7 +186,7 @@ public final class RealChunkBrickMesher implements AutoCloseable {
                         mpos.set(wx, wy, wz);
                         BlockState st = ch.getBlockState(mpos);
                         if (st.isAir()) continue;
-                        int mat = classifyMaterial(st);
+                        int mat = LodSeedGenClient.getRealBlockMaterialId(st);
                         if (mat == 0) continue;
                         int idx = zOff | lx;
                         mats[idx] = (short) mat;
@@ -300,41 +300,6 @@ public final class RealChunkBrickMesher implements AutoCloseable {
         // Flora/cross blocks don't occlude solid blocks
         if (nb >= 25 && nb <= 27) return false;
         return true;
-    }
-
-    private static int classifyMaterial(BlockState st) {
-        Block b = st.getBlock();
-        String id = b.toString().toLowerCase();
-        if (id.contains("air") || id.contains("cave_air") || id.contains("void_air")) return 0;
-        if (id.contains("water")) return 4;
-        if (id.contains("lava")) return 7;
-        if (id.contains("packed_ice") || id.contains("blue_ice") || id.contains("ice")) return 14;
-        if (id.contains("snow")) return 3;
-        if (id.contains("grass_block")) return 2;
-        if (id.contains("short_grass") || id.contains("tall_grass") || id.contains("fern")) return 25;
-        if (id.contains("dandelion") || id.contains("sunflower") || id.contains("wildflowers")) return 26;
-        if (id.contains("poppy") || id.contains("tulip") || id.contains("rose") || id.contains("flower") || id.contains("allium") || id.contains("orchid")) return 27;
-        if (id.contains("pumpkin") || id.contains("melon")) return 28;
-        if (id.contains("spruce_leaves") || id.contains("pine")) return 17;
-        if (id.contains("birch_leaves")) return 18;
-        if (id.contains("leaves") || id.contains("azalea")) return 16;
-        if (id.contains("birch_log") || id.contains("birch_wood")) return 29;
-        if (id.contains("log") || id.contains("wood") || id.contains("stem")) return 21;
-        if (id.contains("planks") || id.contains("fence") || id.contains("door") || id.contains("slab") || id.contains("stairs") || id.contains("hay") || id.contains("wheat") || id.contains("farmland")) return 22;
-        if (id.contains("cobblestone") || id.contains("bricks") || id.contains("wall")) return 23;
-        if (id.contains("sand") || id.contains("sandstone")) return 5;
-        if (id.contains("gravel") || id.contains("clay")) return 11;
-        if (id.contains("dirt") || id.contains("mud") || id.contains("podzol") || id.contains("mycelium") || id.contains("coarse_dirt") || id.contains("rooted_dirt")) return 10;
-        if (id.contains("terracotta") || id.contains("red_sand")) return 19;
-        if (id.contains("deepslate") || id.contains("tuff") || id.contains("blackstone")) return 9;
-        if (id.contains("basalt")) return 12;
-        if (id.contains("obsidian")) return 13;
-        if (id.contains("netherrack")) return 6;
-        if (id.contains("end_stone")) return 8;
-        if (id.contains("glowstone") || id.contains("lantern") || id.contains("torch") || id.contains("sea_lantern")) return 15;
-        if (id.contains("kelp") || id.contains("seagrass")) return 24;
-        if (id.contains("stone") || id.contains("andesite") || id.contains("diorite") || id.contains("granite") || id.contains("calcite") || id.contains("ore") || id.contains("bedrock")) return 1;
-        return st.isSolid() ? 1 : 0;
     }
 
     private static long packLodQuad(int face, int w, int h, int x, int y, int z, int matId, int biomeId, int light, int flags) {
