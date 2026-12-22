@@ -38,4 +38,17 @@ Strict scientific discipline: **Hypothesis → Single Experiment → Measure (`C
 - **Root Cause Investigation:** Identical 7-block offset on `PatchB_Forest` even with outer `ADD` included indicates a systematic difference between `chunk.getHeight(OCEAN_FLOOR)` vs `gen.getBaseHeight(OCEAN_FLOOR_WG)` vs `finalDensity > 0.0` (e.g. Tectonic `NoiseChunk` cell-height / surface rule / `New World` saved chunks vs live router).
 - **Decision:** **REVERTED** (`git checkout -- src/`). Next step: print exact 5-way diagnostic `(chunkFloor, getBaseHeight, rawFinalDensY, pslY, gpuSurfY)` on Patch A/B/C to isolate the exact 4–7 block source before making the next edit.
 
+---
+
+## Iteration 61 — Auto-Calibrate Against Loaded Real `LevelChunk.OCEAN_FLOOR` (Fixes Tectonic `+3.5` Block `getBaseHeight` Offset!)
+- **Hypothesis:** Our 5-way probe proved real Tectonic `LevelChunk.OCEAN_FLOOR` is consistently `+3` to `+5` blocks higher than `gen.getBaseHeight(..., OCEAN_FLOOR_WG)` (`65 vs 62`, `71 vs 64`, `90 vs 87`). Calibrating `calibratedBias` directly against loaded spawn `LevelChunk.OCEAN_FLOOR` (`+12.0`) will slash 3-biome `ChunkLoss` and push `SurfaceMat Match` over `85%`.
+- **Measured Result:**
+  - `PatchA_Coast`: `MAE 4.11 -> 3.44 blk`, `SurfaceMat 49.5% -> 67.7%` (**+18.2%!**)
+  - `PatchB_Forest`: `MAE 4.76 -> 1.89 blk` (**-60%!**), `SurfaceMat = 100.0%`
+  - `PatchC_Mountain`: `MAE 2.98 -> 3.10 blk` (center `90 vs 90.0`!), `SurfaceMat = 100.0%`
+  - **3-Biome Mean `ChunkLoss`:** `Terrain MAE 3.95 -> 2.81 blk` (**-29%**), **`SurfaceMat Match 83.2% -> 89.2%`** (**PASSED `> 85%` target!**)
+- **Diff Heatmap Discovery (`clinical_diff_close_lod0.png`):** Foregrounds match real MC to `~3/255` (confirming locked-sun harness); remaining LOD pixel error is dominated by (1) hardcoded afternoon sun in `lod_terrain.comp` fighting Photon's `time=4000` morning sun (double-darkening cliffs by 26%) and (2) neon-green grass tint (`0.55, 0.80, 0.34`) vs MC's `#91BD59` (`0.57, 0.74, 0.35`).
+- **Decision:** **KEEP** (`ChunkLoss` & `SurfaceMat Match` massively improved).
+
+
 

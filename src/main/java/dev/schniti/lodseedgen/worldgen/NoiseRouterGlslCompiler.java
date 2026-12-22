@@ -89,8 +89,9 @@ public final class NoiseRouterGlslCompiler {
         DensityFunction tempDf  = c.unwrapTransparent(router.temperature());
         DensityFunction vegDf   = c.unwrapTransparent(router.vegetation());
 
-        // Auto-calibrate calibratedBias against the EXACT continuous 1-block GPU FindTopSurface zero-crossing
-        // (eliminating the 4-block offset caused by calibrating against Java's 8-block floored psl.compute()!)
+        // Auto-calibrate calibratedBias directly against ACTUAL generated LevelChunk OCEAN_FLOOR heights
+        // around spawn (100% mod-agnostic: captures any NoiseChunk/Tectonic/SurfaceRule offset that
+        // gen.getBaseHeight(OCEAN_FLOOR_WG) misses by 3-5 blocks!).
         DensityFunction psl = router.preliminarySurfaceLevel();
         var gen = level.getChunkSource().getGenerator();
         var rs = level.getChunkSource().randomState();
@@ -99,23 +100,26 @@ public final class NoiseRouterGlslCompiler {
             pslInnerDens = c.unwrapTransparent((DensityFunction) invokeNoArg(pslDf, "density"));
         }
         double calibratedThresh = 0.0;
-        double calibratedBias = 8.0;
+        double calibratedBias = 12.0;
         List<Double> deltas = new ArrayList<>(25);
         for (int gz = -2; gz <= 2; gz++) {
             for (int gx = -2; gx <= 2; gx++) {
-                int cx = gx * 96 + 64;
-                int cz = gz * 96 - 128;
+                int cx = gx * 64 + 64;
+                int cz = gz * 64 - 128;
                 double gpuZero = (pslInnerDens != null)
                         ? evalContinuousZero(pslInnerDens, cx, cz)
                         : psl.compute(new DensityFunction.SinglePointContext(cx, 0, cz));
-                int bhVal = gen.getBaseHeight(cx, cz, Heightmap.Types.OCEAN_FLOOR_WG, level, rs);
-                double d = bhVal - gpuZero;
-                if (d >= -4.0 && d <= 24.0) deltas.add(d);
+                var loaded = level.getChunkSource().getChunkNow(cx >> 4, cz >> 4);
+                int realY = (loaded != null)
+                        ? loaded.getHeight(Heightmap.Types.OCEAN_FLOOR, cx & 15, cz & 15)
+                        : (gen.getBaseHeight(cx, cz, Heightmap.Types.OCEAN_FLOOR_WG, level, rs) + 3);
+                double d = realY - gpuZero;
+                if (d >= -4.0 && d <= 26.0) deltas.add(d);
             }
         }
         if (!deltas.isEmpty()) {
             deltas.sort(Double::compareTo);
-            calibratedBias = Math.max(0.0, Math.min(18.0, deltas.get(deltas.size() / 2)));
+            calibratedBias = Math.max(0.0, Math.min(20.0, deltas.get(deltas.size() / 2)));
         }
         c.surfaceDensityThreshold = 0.0;
         lastCalibratedBias = calibratedBias;

@@ -799,6 +799,20 @@ public final class LodSeedGenClient implements ClientModInitializer {
                     }
                 }
             }
+            int midX = (minX + maxX) / 2, midZ = (minZ + maxZ) / 2;
+            var midChunk = level.getChunk(midX >> 4, midZ >> 4);
+            int cFloor = midChunk.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.OCEAN_FLOOR, midX & 15, midZ & 15);
+            int bhWg = gen.getBaseHeight(midX, midZ, net.minecraft.world.level.levelgen.Heightmap.Types.OCEAN_FLOOR_WG, level, rs);
+            int fdY = -32;
+            for (int ty = 220; ty >= -32; ty--) {
+                if (rs.router().finalDensity().compute(new net.minecraft.world.level.levelgen.DensityFunction.SinglePointContext(midX, ty, midZ)) > 0.0) {
+                    fdY = ty; break;
+                }
+            }
+            double pslRaw = psl.compute(new net.minecraft.world.level.levelgen.DensityFunction.SinglePointContext(midX, 0, midZ));
+            double gpuY = NoiseRouterGlslCompiler.evalGpuMatchedSurfaceY(midX, midZ);
+            LOGGER.info("[lodseedgen-clinical] 5-WayProbe[{}] @({},{}) -> chunkFloor={}, getBaseHeight={}, rawFinalDensY={}, pslRaw={}, gpuY={}",
+                    patchName, midX, midZ, cFloor, bhWg, fdY, String.format("%.1f", pslRaw), String.format("%.1f", gpuY));
             LOGGER.info("[lodseedgen-clinical] ChunkLoss[{}] ({} real cols): Terrain MAE LOD0={}/LOD1={}/LOD2={} blk (RMSE {}/{}/{}) | SurfaceMat Match={}% | RealCanopy={}%",
                     patchName, totalCols,
                     String.format("%.2f", sumAbs0 / totalCols), String.format("%.2f", sumAbs1 / totalCols), String.format("%.2f", sumAbs2 / totalCols),
