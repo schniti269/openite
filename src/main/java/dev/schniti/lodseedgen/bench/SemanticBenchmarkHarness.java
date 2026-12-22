@@ -61,18 +61,18 @@ public final class SemanticBenchmarkHarness {
     ) {}
 
     public static final PatchSpec[] PATCHES = new PatchSpec[] {
-            // Patch 1: Rich Village + Forest + Meadow Clutter (tall grass, flowers, trees, houses!)
+            // Patch 1: Meadow + Forest edge (exact center = 264, 72, -224; cameras aimed mathematically dead-center!)
             new PatchSpec("ForestVillage", 240, 288, -240, -208,
-                    195.0, 102.0, -188.0, -120.0f, 18.0f, 65.0f,
-                    115.0, 132.0, -142.0, -120.0f, 16.0f, 30.0f),
-            // Patch 2: Coastal Bay + Beach + Terraced Hills + Water/Kelp
+                    195.0, 102.0, -188.0, -117.6f, 22.8f, 65.0f,
+                    115.0, 132.0, -142.0, -118.8f, 19.4f, 30.0f),
+            // Patch 2: Coastal Bay + Beach + Terraced Hills (exact center = 136, 65, -128; aimed dead-center!)
             new PatchSpec("CoastBay", 112, 160, -144, -112,
-                    59.0, 95.0, -97.0, -115.0f, 22.0f, 70.0f,
-                    -60.0, 125.0, -38.0, -114.5f, 14.0f, 30.0f),
-            // Patch 3: Steep Tectonic Mountain + Snow Layers + Cliffs
+                    59.0, 95.0, -97.0, -111.9f, 20.6f, 70.0f,
+                    -60.0, 125.0, -38.0, -114.7f, 15.8f, 30.0f),
+            // Patch 3: Dense Birch + Oak Forest Hillside (exact center = 616, 86, -336; aimed dead-center!)
             new PatchSpec("MountainSnow", 592, 640, -352, -320,
-                    540.0, 138.0, -295.0, -122.0f, 18.0f, 65.0f,
-                    440.0, 165.0, -235.0, -122.0f, 15.0f, 30.0f)
+                    540.0, 138.0, -295.0, -118.3f, 31.6f, 65.0f,
+                    440.0, 165.0, -235.0, -119.9f, 21.8f, 30.0f)
     };
 
     private SemanticBenchmarkHarness() {}
@@ -291,27 +291,54 @@ public final class SemanticBenchmarkHarness {
             ImageIO.write(negImg, "png", outDir.resolve("neg_" + tag + ".png").toFile());
             ImageIO.write(heatImg, "png", outDir.resolve("heat_" + tag + ".png").toFile());
 
-            // 3. Compose 4-Panel Diagnostic Strip: [ Real | LOD L | Inaccuracy Heatmap (|R-L|x4) | Semantic Negative ]
-            int pw = Math.min(w, 480);
-            int ph = (int) Math.round((double) h * pw / w);
+            // 3. Compose Tightly-Cropped 1:1 Zoomed 4-Panel Diagnostic Strip around the EXACT 6-chunk patch!
+            // Cropping tightly around [boxMinX..boxMaxX, boxMinY..boxMaxY] makes every block, tree, and shadow 5-8x larger
+            // and draws a crisp cyan mask outline on REAL so you immediately see the exact pixels compared!
+            int pad = 28;
+            int cropX0 = Math.max(0, boxMinX - pad);
+            int cropY0 = Math.max(0, boxMinY - pad);
+            int cropX1 = Math.min(w, boxMaxX + pad);
+            int cropY1 = Math.min(h, boxMaxY + pad);
+            int cropW = Math.max(64, cropX1 - cropX0);
+            int cropH = Math.max(64, cropY1 - cropY0);
+
+            // Overlay a crisp 1px cyan contour around the exact evaluated patch mask on a copy of REAL
+            BufferedImage realMarked = new BufferedImage(cropW, cropH, BufferedImage.TYPE_INT_RGB);
+            for (int cy = 0; cy < cropH; cy++) {
+                int sy = cropY0 + cy;
+                for (int cx = 0; cx < cropW; cx++) {
+                    int sx = cropX0 + cx;
+                    int idx = sy * w + sx;
+                    boolean inside = semMap[idx] != CLS_SKY;
+                    boolean edge = false;
+                    if (inside && sx > 0 && sx < w - 1 && sy > 0 && sy < h - 1) {
+                        edge = (semMap[idx - 1] == CLS_SKY || semMap[idx + 1] == CLS_SKY
+                                || semMap[idx - w] == CLS_SKY || semMap[idx + w] == CLS_SKY);
+                    }
+                    realMarked.setRGB(cx, cy, edge ? 0xFF00F0FF : realImg.getRGB(sx, sy));
+                }
+            }
+
+            int pw = 420;
+            int ph = Math.max(220, Math.min(480, (int) Math.round((double) cropH * pw / cropW)));
             int barH = 34;
             BufferedImage strip = new BufferedImage(pw * 4, ph + barH, BufferedImage.TYPE_INT_RGB);
             Graphics2D g = strip.createGraphics();
             g.setColor(new Color(14, 16, 22));
             g.fillRect(0, 0, pw * 4, ph + barH);
-            g.drawImage(realImg, 0, barH, pw, ph, null);
-            g.drawImage(lodImg, pw, barH, pw, ph, null);
-            g.drawImage(heatImg, pw * 2, barH, pw, ph, null);
-            g.drawImage(negImg, pw * 3, barH, pw, ph, null);
-            g.setFont(new Font("SansSerif", Font.BOLD, 13));
+            g.drawImage(realMarked, 0, barH, pw, ph, null);
+            g.drawImage(lodImg, pw, barH, pw * 2, barH + ph, cropX0, cropY0, cropX1, cropY1, null);
+            g.drawImage(heatImg, pw * 2, barH, pw * 3, barH + ph, cropX0, cropY0, cropX1, cropY1, null);
+            g.drawImage(negImg, pw * 3, barH, pw * 4, barH + ph, cropX0, cropY0, cropX1, cropY1, null);
+            g.setFont(new Font("SansSerif", Font.BOLD, 12));
             g.setColor(Color.WHITE);
-            g.drawString("REAL (" + patch.name + " " + mode + ")", 8, 22);
-            g.drawString("LOD " + lodLevel + " RENDER", pw + 8, 22);
+            g.drawString("REAL ZOOMED (" + patch.name + " " + mode + ")", 8, 22);
+            g.drawString("LOD " + lodLevel + " RENDER (ZOOMED)", pw + 8, 22);
             double denom = Math.max(1.0, (double) totalPatchPx);
             double flipMean = sumFlip / denom;
             double maeMean = sumMae / denom;
-            g.drawString(String.format("INACCURACY HEATMAP | MAE=%.1f/255 FLIP=%.3f", maeMean, flipMean), pw * 2 + 8, 22);
-            String legend = String.format("SEMANTIC | R:Geo %.0f%% G:Tree %.0f%% Y:Clut %.0f%% M:Str %.0f%% C:Wat %.0f%% O:Shd %.0f%%",
+            g.drawString(String.format("INACCURACY | MAE=%.1f/255 FLIP=%.3f", maeMean, flipMean), pw * 2 + 8, 22);
+            String legend = String.format("SEM | Geo %.0f%% Tr %.0f%% Cl %.0f%% St %.0f%% Wt %.0f%% Sh %.0f%%",
                     100.0 * classErrCount[CLS_GEO] / denom,
                     100.0 * classErrCount[CLS_TREE] / denom,
                     100.0 * classErrCount[CLS_CLUTTER] / denom,
