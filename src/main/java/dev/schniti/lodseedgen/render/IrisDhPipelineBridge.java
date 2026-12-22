@@ -69,6 +69,10 @@ public final class IrisDhPipelineBridge {
     private static double lastCullMs = 0.0;
     private static double lastOpaqueDrawMs = 0.0;
     private static double lastWaterDrawMs = 0.0;
+    private static final Matrix4f SCRATCH_DH_PROJ_INV = new Matrix4f();
+    private static final Matrix4f SCRATCH_MV_INV = new Matrix4f();
+    private static final Matrix3f SCRATCH_NORMAL_MAT = new Matrix3f();
+    private static final int[] SCRATCH_VP = new int[4];
     private static volatile float clinicalMinX = 1.0f, clinicalMaxX = -1.0f, clinicalMinZ = 1.0f, clinicalMaxZ = -1.0f;
 
     public static void setClinicalClipBox(float minX, float maxX, float minZ, float maxZ) {
@@ -415,7 +419,7 @@ public final class IrisDhPipelineBridge {
         int prevClipDepth = GL11.glGetInteger(GL45.GL_CLIP_DEPTH_MODE);
         float prevDepthClear = GL11.glGetFloat(GL11.GL_DEPTH_CLEAR_VALUE);
         boolean reverseZ = prevDepthClear < 0.5f;
-        int[] prevVp = new int[4];
+        int[] prevVp = SCRATCH_VP;
         GL11.glGetIntegerv(GL11.GL_VIEWPORT, prevVp);
 
         try {
@@ -423,9 +427,9 @@ public final class IrisDhPipelineBridge {
             var camPos = mc.gameRenderer.mainCamera().position();
             Matrix4fc mv = CapturedRenderingState.INSTANCE.getGbufferModelView();
             Matrix4f dhProj = DHCompat.getProjection();
-            Matrix4f dhProjInv = new Matrix4f(dhProj).invert();
-            Matrix4f mvInv = new Matrix4f(mv).invert();
-            Matrix3f normalMat = new Matrix3f(mv).invert().transpose();
+            Matrix4f dhProjInv = SCRATCH_DH_PROJ_INV.set(dhProj).invert();
+            Matrix4f mvInv = SCRATCH_MV_INV.set(mv).invert();
+            Matrix3f normalMat = SCRATCH_NORMAL_MAT.set(mv).invert().transpose();
 
             pass.framebuffer.bind();
             GL11.glViewport(0, 0, width, height);

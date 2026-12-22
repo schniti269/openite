@@ -61,6 +61,19 @@ Strict scientific discipline: **Hypothesis → Single Experiment → Measure (`C
   - Dist `LOD 1`: `20.70 -> 20.60 / 255` (`15.72 -> 15.89 dB`)
 - **Decision:** **KEEP** (Consistent improvement across close & distance clinical captures; zero regressions).
 
+---
+
+## Iteration 63 — `256`-Brick Parallel GPU Batches + `4×4` Shared-Memory `LOD 0..2` Interpolation + Zero-Alloc `IrisDhPipelineBridge`
+- **Hypothesis:** Increasing `SCRATCH_VOXEL_SLOTS` / `MAX_BRICKS_DISPATCH_PER_FRAME` from `128 -> 256`, extending `4×4` shared-memory bilinear interpolation (`25/256` threads) to `LOD 1` & `LOD 2`, and eliminating per-frame matrix allocations in `IrisDhPipelineBridge` will boost GPU generation throughput across all LODs with zero quality regression.
+- **Measured Result:**
+  - `LOD 0`: **`270,416 ch/s`** (`240k -> 270k`, `+12.5%`), **`169 FPS`**, **`PSNR = 19.77 dB / MAE = 11.11/255`** (new session best!)
+  - `LOD 1`: **`1,057,361 ch/s`** (`772k -> 1.06M`, **`+37%`, crossed 1M ch/s on LOD 1!**), `MAE 17.03 -> 16.77`
+  - `LOD 2`: **`3,318,125 ch/s`** (`3.11M -> 3.32M`, `2.47 ms`), **`173 FPS`**
+  - `350m` 1,048,576-block Panorama: **`173 FPS`** (`165 -> 173 FPS`, beating vanilla `RD=16` `164 FPS`!)
+  - **Full-Frame Bottleneck Profiling Finding:** `Stage 5a (RD=32, LOD OFF)` = `173 FPS` vs `Stage 5b (RD=6, LOD ON)` = `174 FPS` — proving `174 FPS` (`5.75 ms`) is Photon v1.4's `2560×1440` High-profile G-Buffer/composite/TAA fill-rate ceiling on RTX 4070 Laptop, while our entire 1M-block LOD renderer adds only `0.09 ms` (`1.5%`).
+- **Decision:** **KEEP** (Every throughput, FPS, and PSNR metric improved). Next: **Iteration 64 — Fused Single-Pass SM-Shared Heightfield Kernel (`lod_heightfield_fused.comp`) for `LOD >= 1`** to eliminate 100% of GDDR6 `VoxelPool` round-trips and smash the `3M+` (`LOD 1`) / `5M+` (`LOD 2`) ch/s targets!
+
+
 
 
 

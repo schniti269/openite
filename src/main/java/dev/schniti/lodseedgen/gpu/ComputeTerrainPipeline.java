@@ -14,7 +14,7 @@ public final class ComputeTerrainPipeline implements AutoCloseable {
     private static final int WORKGROUP_SIZE = 4; // 4x4x4 = 64 invocations per workgroup
     private static final int VOXELS_PER_BRICK = QuantizedBrickPool.BRICK_VOXELS;
     public static final int DEFAULT_MAX_RESIDENT_BRICKS = 16384;
-    private static final int SCRATCH_VOXEL_SLOTS = 128; // 16 MB ring buffer for 128-brick parallel GPU batches!
+    private static final int SCRATCH_VOXEL_SLOTS = 256; // 32 MB ring buffer for 256-brick parallel GPU batches!
 
     private final int maxResidentBricks;
     private int terrainProgramId = 0;
