@@ -6,66 +6,104 @@ import dev.schniti.lodseedgen.lod.LodOctreeManager;
 import org.lwjgl.opengl.GL43;
 import org.lwjgl.opengl.GL46;
 
-import java.io.IOException;
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
-
 /**
- * Dispatches N-sized terrain generation directly on the GPU via OpenGL 4.6 Compute Shaders.
- * Output stays resident in a Shader Storage Buffer Object (SSBO) so a mesh shader can
- * consume it with zero CPU readback.
+ * Dispatches N-sized terrain generation (lod_terrain.comp) and GPU greedy meshing
+ * (lod_mesher.comp) directly on OpenGL 4.6 Compute with zero CPU readback.
  */
-public final class ComputeTerrainPipeline {
+public final class ComputeTerrainPipeline implements AutoCloseable {
     private static final int WORKGROUP_SIZE = 4; // 4x4x4 = 64 invocations per workgroup
-    private static final int VOXELS_PER_BRICK =
-            LodOctreeManager.SECTION_VOXELS * LodOctreeManager.SECTION_VOXELS * LodOctreeManager.SECTION_VOXELS;
-    private static final int MAX_RESIDENT_BRICKS = 4096;
+    private static final int VOXELS_PER_BRICK = QuantizedBrickPool.BRICK_VOXELS;
+    public static final int DEFAULT_MAX_RESIDENT_BRICKS = 8192;
+    private static final int SCRATCH_VOXEL_SLOTS = 64; // 8 MB ring buffer (voxels are immediately meshed to QuadPool!)
 
-    private int programId = 0;
+    private final int maxResidentBricks;
+    private int terrainProgramId = 0;
+    private int mesherProgramId = 0;
     private int voxelSsboId = 0;
+    private int quadCounterSsboId = 0;
+
     private int uWorldSeedLoc;
     private int uBrickOriginLoc;
     private int uVoxelStepLoc;
     private int uBrickSlotLoc;
+    private int uDimensionTypeLoc;
 
-    public void init() {
-        String source = loadShaderResource("/assets/lodseedgen/shaders/lod_terrain.comp");
-        int shaderId = GL46.glCreateShader(GL43.GL_COMPUTE_SHADER);
-        GL46.glShaderSource(shaderId, source);
-        GL46.glCompileShader(shaderId);
+    private int mBrickSlotLoc;
+    private int mBrickIdxLoc;
+    private int mQuadBaseOffsetLoc;
+    private int mQuadCapacityLoc;
 
-        if (GL46.glGetShaderi(shaderId, GL46.GL_COMPILE_STATUS) == GL46.GL_FALSE) {
-            String log = GL46.glGetShaderInfoLog(shaderId);
-            throw new IllegalStateException("Failed to compile lod_terrain.comp:\n" + log);
-        }
-
-        programId = GL46.glCreateProgram();
-        GL46.glAttachShader(programId, shaderId);
-        GL46.glLinkProgram(programId);
-        GL46.glDeleteShader(shaderId);
-
-        if (GL46.glGetProgrami(programId, GL46.GL_LINK_STATUS) == GL46.GL_FALSE) {
-            String log = GL46.glGetProgramInfoLog(programId);
-            throw new IllegalStateException("Failed to link compute program:\n" + log);
-        }
-
-        uWorldSeedLoc = GL46.glGetUniformLocation(programId, "uWorldSeed");
-        uBrickOriginLoc = GL46.glGetUniformLocation(programId, "uBrickOrigin");
-        uVoxelStepLoc = GL46.glGetUniformLocation(programId, "uVoxelStep");
-        uBrickSlotLoc = GL46.glGetUniformLocation(programId, "uBrickSlot");
-
-        // Allocate GPU-resident brick pool: 4 bytes (packed uint32) per voxel
-        long totalBytes = (long) MAX_RESIDENT_BRICKS * VOXELS_PER_BRICK * Integer.BYTES;
-        voxelSsboId = GL46.glCreateBuffers();
-        GL46.glNamedBufferStorage(voxelSsboId, totalBytes, 0);
-
-        LodSeedGenClient.LOGGER.info("Allocated GPU LOD Voxel Pool: {} MB", totalBytes / (1024 * 1024));
+    public ComputeTerrainPipeline() {
+        this(DEFAULT_MAX_RESIDENT_BRICKS);
     }
 
-    /**
-     * Generates one 32x32x32 LOD brick at the exact N-sized resolution of its LOD level.
-     */
+    public ComputeTerrainPipeline(int maxResidentBricks) {
+        this.maxResidentBricks = maxResidentBricks;
+    }
+
+    public void init() {
+        init(null);
+    }
+
+    public void init(String customDensityGlsl) {
+        terrainProgramId = ShaderCompiler.compileComputeProgram("lod_terrain.comp", customDensityGlsl);
+        refreshTerrainUniforms();
+
+        mesherProgramId = ShaderCompiler.compileComputeProgram("lod_mesher.comp");
+        mBrickSlotLoc = GL46.glGetUniformLocation(mesherProgramId, "uBrickSlot");
+        mBrickIdxLoc = GL46.glGetUniformLocation(mesherProgramId, "uBrickIdx");
+        mQuadBaseOffsetLoc = GL46.glGetUniformLocation(mesherProgramId, "uQuadBaseOffset");
+        mQuadCapacityLoc = GL46.glGetUniformLocation(mesherProgramId, "uQuadCapacity");
+
+        long totalBytes = (long) SCRATCH_VOXEL_SLOTS * VOXELS_PER_BRICK * Integer.BYTES;
+        voxelSsboId = GL46.glCreateBuffers();
+        GL46.glNamedBufferStorage(voxelSsboId, totalBytes, GL46.GL_DYNAMIC_STORAGE_BIT);
+
+        // QuadCounter: quadCount, maxQuads, bucketCounts[8] (10 * uint32 = 40 bytes)
+        quadCounterSsboId = GL46.glCreateBuffers();
+        GL46.glNamedBufferStorage(quadCounterSsboId, 10L * Integer.BYTES, GL46.GL_DYNAMIC_STORAGE_BIT);
+
+        LodSeedGenClient.LOGGER.info("Allocated GPU Scratch Voxel Ring: {} MB ({} scratch slots for {} resident bricks)",
+                totalBytes / (1024L * 1024L), SCRATCH_VOXEL_SLOTS, maxResidentBricks);
+    }
+
+    public boolean recompileTerrainWithRouterGlsl(String compiledRouterGlsl) {
+        if (compiledRouterGlsl == null || compiledRouterGlsl.isBlank()) {
+            return false;
+        }
+        try {
+            int newProg = ShaderCompiler.compileComputeProgram("lod_terrain.comp", compiledRouterGlsl);
+            if (terrainProgramId != 0) {
+                GL46.glDeleteProgram(terrainProgramId);
+            }
+            terrainProgramId = newProg;
+            refreshTerrainUniforms();
+            LodSeedGenClient.LOGGER.info("Hot-swapped GPU lod_terrain.comp with live mod-agnostic NoiseRouter AST!");
+            return true;
+        } catch (Throwable t) {
+            LodSeedGenClient.LOGGER.warn("Compiled NoiseRouter GLSL failed to compile on GPU; keeping fallback shader: {}", t.getMessage());
+            return false;
+        }
+    }
+
+    private void refreshTerrainUniforms() {
+        uWorldSeedLoc = GL46.glGetUniformLocation(terrainProgramId, "uWorldSeed");
+        uBrickOriginLoc = GL46.glGetUniformLocation(terrainProgramId, "uBrickOrigin");
+        uVoxelStepLoc = GL46.glGetUniformLocation(terrainProgramId, "uVoxelStep");
+        uBrickSlotLoc = GL46.glGetUniformLocation(terrainProgramId, "uBrickSlot");
+        uDimensionTypeLoc = GL46.glGetUniformLocation(terrainProgramId, "uDimensionType");
+    }
+
+    /** Generates one 32x32x32 LOD brick at the N-sized resolution of its LOD level. */
     public void dispatchBrickGeneration(long nodeKey, int brickSlot, long worldSeed) {
+        dispatchBrickGeneration(nodeKey, brickSlot, worldSeed, 0, 0);
+    }
+
+    public void dispatchBrickGeneration(long nodeKey, int brickSlot, long worldSeed, int dimensionType) {
+        dispatchBrickGeneration(nodeKey, brickSlot, worldSeed, dimensionType, 0);
+    }
+
+    public void dispatchBrickGeneration(long nodeKey, int scratchSlot, long worldSeed, int dimensionType, int noiseSsboId) {
         int lod = LodNodeKey.unpackLod(nodeKey);
         int voxelStep = LodNodeKey.voxelSizeBlocks(lod);
         int brickWorldSize = LodOctreeManager.SECTION_VOXELS * voxelStep;
@@ -74,21 +112,52 @@ public final class ComputeTerrainPipeline {
         int originY = LodNodeKey.unpackY(nodeKey) * brickWorldSize;
         int originZ = LodNodeKey.unpackZ(nodeKey) * brickWorldSize;
 
-        GL46.glUseProgram(programId);
+        GL46.glUseProgram(terrainProgramId);
         GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 0, voxelSsboId);
+        if (noiseSsboId != 0) {
+            GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 1, noiseSsboId);
+        }
 
         GL46.glUniform1i(uWorldSeedLoc, (int) (worldSeed ^ (worldSeed >>> 32)));
         GL46.glUniform3i(uBrickOriginLoc, originX, originY, originZ);
         GL46.glUniform1i(uVoxelStepLoc, voxelStep);
-        GL46.glUniform1i(uBrickSlotLoc, brickSlot);
+        GL46.glUniform1i(uBrickSlotLoc, Math.floorMod(scratchSlot, SCRATCH_VOXEL_SLOTS));
+        GL46.glUniform1i(uDimensionTypeLoc, dimensionType);
 
-        int groups = LodOctreeManager.SECTION_VOXELS / WORKGROUP_SIZE; // 32 / 4 = 8
-        GL46.glDispatchCompute(groups, groups, groups);
+        int colGroups = LodOctreeManager.SECTION_VOXELS / 8; // 32 / 8 = 4 (local_size_x=8, y=1, z=8 loops 32 ly)
+        GL46.glDispatchCompute(colGroups, 1, colGroups);
     }
 
-    /**
-     * Call once per batch after all dispatches before mesh shader reads the SSBO.
-     */
+    /** Uploads a CPU-sampled real-worldgen 32x32x32 voxel brick directly into VoxelPool SSBO. */
+    public void uploadCpuBrick(int brickSlot, int[] packedVoxels) {
+        if (voxelSsboId == 0 || packedVoxels == null || packedVoxels.length != VOXELS_PER_BRICK) {
+            return;
+        }
+        long byteOffset = (long) Math.floorMod(brickSlot, SCRATCH_VOXEL_SLOTS) * VOXELS_PER_BRICK * Integer.BYTES;
+        GL46.glNamedBufferSubData(voxelSsboId, byteOffset, packedVoxels);
+    }
+
+    /** Runs GPU greedy meshing on a generated voxel brick, emitting 64-bit quads into QuadPool and writing quadCount to BrickMetaBuffer. */
+    public void dispatchGreedyMesh(int brickSlot, int brickIdx, int quadPoolSsboId, int brickMetaSsboId, int quadBaseOffset, int quadCapacity) {
+        int[] zero = new int[10];
+        GL46.glNamedBufferSubData(quadCounterSsboId, 0, zero);
+
+        GL46.glUseProgram(mesherProgramId);
+        GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 0, voxelSsboId);
+        GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 1, quadPoolSsboId);
+        GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 2, quadCounterSsboId);
+        GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 3, brickMetaSsboId);
+
+        GL46.glUniform1i(mBrickSlotLoc, Math.floorMod(brickSlot, SCRATCH_VOXEL_SLOTS));
+        GL46.glUniform1ui(mBrickIdxLoc, brickIdx);
+        GL46.glUniform1ui(mQuadBaseOffsetLoc, quadBaseOffset);
+        GL46.glUniform1ui(mQuadCapacityLoc, quadCapacity);
+
+        // 32 slices x 6 cardinal faces
+        GL46.glDispatchCompute(LodOctreeManager.SECTION_VOXELS, 6, 1);
+    }
+
+    /** Call once per batch after all dispatches before mesher or renderer reads the SSBO. */
     public void insertBarrier() {
         GL43.glMemoryBarrier(GL43.GL_SHADER_STORAGE_BARRIER_BIT);
     }
@@ -97,19 +166,19 @@ public final class ComputeTerrainPipeline {
         return voxelSsboId;
     }
 
-    public void close() {
-        if (voxelSsboId != 0) GL46.glDeleteBuffers(voxelSsboId);
-        if (programId != 0) GL46.glDeleteProgram(programId);
+    public int getQuadCounterSsboId() {
+        return quadCounterSsboId;
     }
 
-    private static String loadShaderResource(String path) {
-        try (InputStream in = ComputeTerrainPipeline.class.getResourceAsStream(path)) {
-            if (in == null) {
-                throw new IllegalStateException("Shader resource not found: " + path);
-            }
-            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            throw new RuntimeException("Error reading shader: " + path, e);
-        }
+    public int getMaxResidentBricks() {
+        return maxResidentBricks;
+    }
+
+    @Override
+    public void close() {
+        if (quadCounterSsboId != 0) GL46.glDeleteBuffers(quadCounterSsboId);
+        if (voxelSsboId != 0) GL46.glDeleteBuffers(voxelSsboId);
+        if (mesherProgramId != 0) GL46.glDeleteProgram(mesherProgramId);
+        if (terrainProgramId != 0) GL46.glDeleteProgram(terrainProgramId);
     }
 }

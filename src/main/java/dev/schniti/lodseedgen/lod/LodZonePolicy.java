@@ -3,7 +3,8 @@ package dev.schniti.lodseedgen.lod;
 import dev.schniti.lodseedgen.config.LodEngineConfig;
 
 /**
- * Deterministic 4-zone spatial classifier, tunable LOD curve, and coarse-to-fine priority rule.
+ * Deterministic 4-zone spatial classifier, tunable LOD curve, Bayer dither band,
+ * and coarse-to-fine cold-start priority rule.
  */
 public final class LodZonePolicy {
     public enum Zone {
@@ -23,7 +24,7 @@ public final class LodZonePolicy {
         if (distanceChunks <= cfg.rFullChunks) {
             return Zone.ZONE_2_NVIDIUM_HYBRID;
         }
-        float rMid = Math.min(cfg.rMaxChunks, cfg.rFullChunks * 3.0f);
+        float rMid = cfg.rMidChunks();
         if (distanceChunks <= rMid) {
             return Zone.ZONE_3_LOD_TRANSITION;
         }
@@ -43,6 +44,17 @@ public final class LodZonePolicy {
         double raw = sharpnessK * (Math.log(distanceChunks / rFullChunks) / Math.log(2.0)) + 1.0;
         int lod = (int) Math.floor(raw);
         return Math.max(1, Math.min(LodOctreeManager.MAX_LOD_LEVEL, lod));
+    }
+
+    /**
+     * Exact Java mirror of computeDitherAlpha() in shaders/include/lod_common.glsl.
+     */
+    public static float computeDitherAlpha(float distanceChunks, float boundaryChunks, float blendWidth) {
+        if (blendWidth <= 0.001f) {
+            return distanceChunks >= boundaryChunks ? 1.0f : 0.0f;
+        }
+        float t = (distanceChunks - (boundaryChunks - blendWidth * 0.5f)) / blendWidth;
+        return Math.max(0.0f, Math.min(1.0f, t));
     }
 
     /**

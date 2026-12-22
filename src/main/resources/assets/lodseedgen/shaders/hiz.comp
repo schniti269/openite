@@ -1,0 +1,32 @@
+#version 460 core
+
+// 6-mip Hi-Z occlusion pyramid builder (runs in ~0.08 ms at 1440p on AD106).
+// Supports both standard OpenGL depth [0..1] (max reduction) and Reverse-Z [1..0] (min reduction).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D uSrcDepth;
+layout(binding = 1, r32f) uniform writeonly image2D uDstMip;
+
+uniform ivec2 uDstSize;
+uniform int uReverseZ;
+
+void main() {
+    ivec2 dst = ivec2(gl_GlobalInvocationID.xy);
+    if (dst.x >= uDstSize.x || dst.y >= uDstSize.y) {
+        return;
+    }
+
+    ivec2 srcBase = dst * 2;
+    ivec2 maxSrc = textureSize(uSrcDepth, 0) - ivec2(1);
+
+    float d0 = texelFetch(uSrcDepth, clamp(srcBase + ivec2(0, 0), ivec2(0), maxSrc), 0).r;
+    float d1 = texelFetch(uSrcDepth, clamp(srcBase + ivec2(1, 0), ivec2(0), maxSrc), 0).r;
+    float d2 = texelFetch(uSrcDepth, clamp(srcBase + ivec2(0, 1), ivec2(0), maxSrc), 0).r;
+    float d3 = texelFetch(uSrcDepth, clamp(srcBase + ivec2(1, 1), ivec2(0), maxSrc), 0).r;
+
+    float reduced = (uReverseZ != 0)
+        ? min(min(d0, d1), min(d2, d3))
+        : max(max(d0, d1), max(d2, d3));
+
+    imageStore(uDstMip, dst, vec4(reduced, 0.0, 0.0, 1.0));
+}

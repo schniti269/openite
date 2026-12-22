@@ -1,25 +1,104 @@
 #version 460 core
 #extension GL_NV_mesh_shader : require
+#include "include/lod_common.glsl"
 
+// Path A (Iris Shaders OFF — NVIDIA RTX):
+// Each workgroup expands up to 16 packed 64-bit quads (64 vertices, 32 triangles)
+// directly from the Paged Quad Pool with zero VBOs.
 layout(local_size_x = 32) in;
 layout(triangles, max_vertices = 64, max_primitives = 32) out;
 
-layout(std430, binding = 0) readonly buffer VoxelPool {
-    uint voxels[];
+layout(std430, binding = 0) readonly buffer BrickMetaBuffer {
+    BrickGpuMeta bricks[];
+};
+
+layout(std430, binding = 1) readonly buffer PageTableBuffer {
+    uint pageTable[];
+};
+
+layout(std430, binding = 2) readonly buffer QuadPool {
+    uint64_t quads[];
+};
+
+layout(std430, binding = 3) readonly buffer MaterialPalette {
+    uint64_t materials[];
 };
 
 uniform mat4 uViewProj;
+uniform vec3 uCameraPos;
 
 out PerVertexData {
     vec3 color;
+    vec3 worldPos;
+    float emissive;
+    float distChunks;
+    flat uint face;
+    flat uint light;
+    flat uint flags;
+    flat uint matId;
+    flat uint tintFlags;
 } v_out[];
 
-// Prototype mesh shader stub:
-// In the full implementation, a greedy-meshing compute pass compacts exposed voxel faces
-// into 64-bit quad descriptors, and each mesh workgroup expands up to 16 quads (64 verts, 32 tris).
 void main() {
     uint tid = gl_LocalInvocationID.x;
+    uint encoded = gl_WorkGroupID.x;
+    uint brickIdx = encoded >> 12u;
+    uint localGroup = encoded & 0xFFFu;
+
+    BrickGpuMeta b = bricks[brickIdx];
+    uint totalQuads = b.pageAndCounts.y;
+    uint groupBaseQuad = localGroup * 16u;
+    uint quadsInGroup = (totalQuads > groupBaseQuad) ? min(16u, totalQuads - groupBaseQuad) : 0u;
+
     if (tid == 0u) {
-        gl_PrimitiveCountNV = 0u;
+        gl_PrimitiveCountNV = quadsInGroup * 2u;
+    }
+
+    float voxelSize = float(1 << b.originAndLod.w);
+    vec3 brickOriginRel = vec3(b.originAndLod.xyz) - uCameraPos;
+
+    // Lanes 0..15 each expand 1 quad -> 4 vertices + 2 triangles (6 indices)
+    if (tid < quadsInGroup) {
+        uint qLocalIdx = groupBaseQuad + tid;
+        uint pageIdx = pageTable[b.pageAndCounts.x + (qLocalIdx / QUADS_PER_PAGE)];
+        uint64_t q = quads[pageIdx * QUADS_PER_PAGE + (qLocalIdx % QUADS_PER_PAGE)];
+
+        uint face = unpackQuadFace(q);
+        uvec2 sz = unpackQuadSize(q);
+        uvec3 pos = unpackQuadPos(q);
+        uint matId = unpackQuadMatId(q);
+        uint light = unpackQuadLight(q);
+        uint flags = unpackQuadFlags(q);
+
+        uint64_t mat = materials[matId];
+        vec3 albedo = unpackMaterialAlbedo(mat).rgb;
+        float emissive = unpackMaterialEmissive(mat);
+
+        uint vBase = tid * 4u;
+        vec3 centerRel = brickOriginRel + (vec3(pos) + 0.5 * vec3(sz.x, 1.0, sz.y)) * voxelSize;
+        float distChunks = length(centerRel.xz) * (1.0 / 16.0);
+
+        for (uint c = 0u; c < 4u; c++) {
+            vec3 localPos = expandQuadCorner(face, pos, sz, c) * voxelSize;
+            vec4 clip = uViewProj * vec4(brickOriginRel + localPos, 1.0);
+            gl_MeshVerticesNV[vBase + c].gl_Position = clip;
+            v_out[vBase + c].color = albedo;
+            v_out[vBase + c].worldPos = vec3(b.originAndLod.xyz) + localPos;
+            v_out[vBase + c].emissive = emissive;
+            v_out[vBase + c].distChunks = distChunks;
+            v_out[vBase + c].face = face;
+            v_out[vBase + c].light = light;
+            v_out[vBase + c].flags = flags;
+            v_out[vBase + c].matId = matId;
+            v_out[vBase + c].tintFlags = unpackMaterialTintFlags(mat);
+        }
+
+        uint pBase = tid * 6u;
+        gl_PrimitiveIndicesNV[pBase + 0u] = vBase + 0u;
+        gl_PrimitiveIndicesNV[pBase + 1u] = vBase + 1u;
+        gl_PrimitiveIndicesNV[pBase + 2u] = vBase + 2u;
+        gl_PrimitiveIndicesNV[pBase + 3u] = vBase + 0u;
+        gl_PrimitiveIndicesNV[pBase + 4u] = vBase + 2u;
+        gl_PrimitiveIndicesNV[pBase + 5u] = vBase + 3u;
     }
 }

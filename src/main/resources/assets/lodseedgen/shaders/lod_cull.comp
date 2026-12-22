@@ -1,0 +1,163 @@
+#version 460 core
+#include "include/lod_common.glsl"
+
+// Unified GPU frustum + LOD curve + vanilla exclusion + Hi-Z occlusion culling pass.
+// Shared identically between Path A (GL_NV_mesh_shader) and Path B (glMultiDrawElementsIndirect).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer BrickMetaBuffer {
+    BrickGpuMeta bricks[];
+};
+
+struct DrawElementsIndirectCommand {
+    uint count;
+    uint instanceCount;
+    uint firstIndex;
+    int  baseVertex;
+    uint baseInstance;
+};
+
+struct DrawMeshTasksIndirectCommandNV {
+    uint count;
+    uint first;
+};
+
+layout(std430, binding = 1) writeonly buffer IndirectCommandsPathB {
+    DrawElementsIndirectCommand cmdsB[];
+};
+
+layout(std430, binding = 2) writeonly buffer IndirectCommandsPathA {
+    DrawMeshTasksIndirectCommandNV cmdsA[];
+};
+
+layout(std430, binding = 3) buffer CullCounters {
+    uint visibleBrickCount;
+    uint visibleQuadCount;
+};
+
+layout(binding = 0) uniform sampler2D uHiZTex;
+
+uniform uint uBrickCount;
+uniform mat4 uViewProj;
+uniform vec4 uFrustumPlanes[6];
+uniform vec3 uCameraPos;
+uniform float uRSimChunks;
+uniform float uRFullChunks;
+uniform float uSharpnessK;
+uniform float uDitherWidth;
+uniform int uHiZLevels;
+uniform int uReverseZ;
+uniform int uForceLod;
+
+bool aabbInFrustum(vec3 bmin, vec3 bmax) {
+    for (int i = 0; i < 6; i++) {
+        vec4 p = uFrustumPlanes[i];
+        vec3 positive = vec3(
+            p.x >= 0.0 ? bmax.x : bmin.x,
+            p.y >= 0.0 ? bmax.y : bmin.y,
+            p.z >= 0.0 ? bmax.z : bmin.z
+        );
+        if (dot(p.xyz, positive) + p.w < 0.0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool aabbOccludedHiZ(vec3 bmin, vec3 bmax) {
+    if (uHiZLevels <= 0) {
+        return false;
+    }
+    vec2 minUv = vec2(1.0);
+    vec2 maxUv = vec2(0.0);
+    float closestDepth = (uReverseZ != 0) ? 0.0 : 1.0;
+
+    for (int i = 0; i < 8; i++) {
+        vec3 c = vec3(
+            (i & 1) != 0 ? bmax.x : bmin.x,
+            (i & 2) != 0 ? bmax.y : bmin.y,
+            (i & 4) != 0 ? bmax.z : bmin.z
+        );
+        vec4 clip = uViewProj * vec4(c - uCameraPos, 1.0);
+        if (clip.w <= 0.001) {
+            return false; // Straddles near plane: never occlude
+        }
+        vec3 ndc = clip.xyz / clip.w;
+        vec2 uv = ndc.xy * 0.5 + 0.5;
+        float depth = ndc.z * 0.5 + 0.5;
+        minUv = min(minUv, uv);
+        maxUv = max(maxUv, uv);
+        closestDepth = (uReverseZ != 0) ? max(closestDepth, depth) : min(closestDepth, depth);
+    }
+
+    minUv = clamp(minUv, vec2(0.0), vec2(1.0));
+    maxUv = clamp(maxUv, vec2(0.0), vec2(1.0));
+    vec2 sz = (maxUv - minUv) * vec2(textureSize(uHiZTex, 0));
+    float maxDim = max(sz.x, sz.y);
+    int mip = clamp(int(ceil(log2(max(maxDim, 1.0)))), 0, uHiZLevels - 1);
+
+    float occluder = textureLod(uHiZTex, (minUv + maxUv) * 0.5, float(mip)).r;
+    return (uReverseZ != 0) ? (closestDepth < occluder) : (closestDepth > occluder);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= uBrickCount) {
+        return;
+    }
+
+    BrickGpuMeta b = bricks[idx];
+    // Always initialize indirect commands to count=0 so no CPU count readback is needed
+    cmdsB[idx].count = 0u;
+    cmdsB[idx].instanceCount = 0u;
+    cmdsB[idx].firstIndex = 0u;
+    cmdsB[idx].baseVertex = 0;
+    cmdsB[idx].baseInstance = idx;
+    cmdsA[idx].count = 0u;
+    cmdsA[idx].first = idx << 12u;
+
+    if ((b.pageAndCounts.w & 1u) == 0u || b.pageAndCounts.y == 0u) {
+        return;
+    }
+
+    int lod = b.originAndLod.w;
+    float brickWorldSize = float(BRICK_DIM) * float(1 << lod);
+    vec3 bmin = vec3(b.originAndLod.xyz);
+    vec3 bmax = bmin + vec3(brickWorldSize);
+    vec3 center = (bmin + bmax) * 0.5;
+
+    float distChunks = length(center.xz - uCameraPos.xz) * (1.0 / 16.0);
+
+    // Strict single-LOD ring selection: prevents overlapping LOD 1..5 bricks from Z-fighting!
+    // (No hard R_sim circle hole: uHandoffMask + uMcDepth yield pixel-for-pixel to real loaded chunks!)
+    int targetLod = (uForceLod >= 0) ? uForceLod : computeTargetLod(distChunks, uRFullChunks, uSharpnessK);
+    if (lod != targetLod) {
+        bricks[idx].pageAndCounts.w &= ~2u;
+        return;
+    }
+
+    // Frustum cull
+    if (!aabbInFrustum(bmin - uCameraPos, bmax - uCameraPos)) {
+        bricks[idx].pageAndCounts.w &= ~2u;
+        return;
+    }
+
+    // Hi-Z occlusion cull (disabled when uHiZLevels <= 0)
+    if (uHiZLevels > 0 && aabbOccludedHiZ(bmin, bmax)) {
+        bricks[idx].pageAndCounts.w &= ~2u;
+        return;
+    }
+
+    bricks[idx].pageAndCounts.w |= 2u;
+
+    atomicAdd(visibleBrickCount, 1u);
+    uint qCount = b.pageAndCounts.y;
+    atomicAdd(visibleQuadCount, qCount);
+
+    // Path B: zero-VBO indexed draw (6 indices per quad)
+    cmdsB[idx].count = qCount * 6u;
+    cmdsB[idx].instanceCount = 1u;
+
+    // Path A: NV mesh shader (16 quads per workgroup)
+    cmdsA[idx].count = (qCount + 15u) >> 4u;
+}

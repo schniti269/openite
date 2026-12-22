@@ -1,0 +1,161 @@
+#version 460 core
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#include "include/lod_common.glsl"
+
+// Greedy mesher compute pass: reads a 32x32x32 voxel brick, culls interior faces,
+// merges adjacent faces with identical material/biome/light into greedy rectangles (up to 32x32),
+// and writes 8-byte uint64_t quads into the Paged Quad Pool with zero global atomic contention
+// inside each subgroup warp.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer VoxelPool {
+    uint voxels[];
+};
+
+layout(std430, binding = 1) writeonly buffer QuadPool {
+    uint64_t quads[];
+};
+
+layout(std430, binding = 2) buffer QuadCounter {
+    uint quadCount;
+    uint maxQuads;
+    uint bucketCounts[8];
+};
+
+layout(std430, binding = 3) buffer BrickMetaBuffer {
+    BrickGpuMeta bricks[];
+};
+
+uniform int uBrickSlot;
+uniform uint uBrickIdx;
+uniform uint uQuadBaseOffset;
+uniform uint uQuadCapacity;
+
+shared uint sSliceMask[BRICK_DIM]; // 1024-bit occupancy row cache (128 bytes)
+shared uint sSliceData[BRICK_DIM * BRICK_DIM]; // 32x32 slice (4 KB, well inside 32 KB Ada limit)
+
+uint readVoxel(int x, int y, int z) {
+    if (x < 0 || x >= int(BRICK_DIM) || y < 0 || y >= int(BRICK_DIM) || z < 0 || z >= int(BRICK_DIM)) {
+        return 0u;
+    }
+    uint localIndex = uint(x) + (uint(z) * BRICK_DIM) + (uint(y) * BRICK_DIM * BRICK_DIM);
+    return voxels[uint(uBrickSlot) * BRICK_VOXELS + localIndex];
+}
+
+bool isTranslucentMat(uint matId) {
+    return matId == 4u || matId == 14u; // water or ice
+}
+
+bool isSolidOrOpaque(uint v) {
+    uint matId = v & 0xFFFFu;
+    return matId != 0u && !isTranslucentMat(matId);
+}
+
+void emitQuad(uint face, uint w, uint h, uvec3 pos, uint voxel) {
+    uint matId = voxel & 0xFFFFu;
+    uint light = (voxel >> 16u) & 0xFFu;
+    uint biomeId = (voxel >> 24u) & 0xFFu;
+    uint flags = isTranslucentMat(matId) ? 1u : 0u;
+
+    uint bucket = (flags & 1u) != 0u ? BUCKET_TRANSLUCENT : (1u + min(face, 5u));
+
+    // Warp-level stream compaction eliminates 31/32 global atomicAdd ops per warp
+    uvec4 activeBallot = subgroupBallot(true);
+    uint warpCount = subgroupBallotBitCount(activeBallot);
+    uint laneOffset = subgroupBallotExclusiveBitCount(activeBallot);
+
+    uint baseIdx = 0u;
+    if (subgroupElect()) {
+        baseIdx = atomicAdd(quadCount, warpCount);
+        atomicAdd(bucketCounts[bucket], warpCount);
+    }
+    baseIdx = subgroupBroadcastFirst(baseIdx);
+
+    uint outIdx = baseIdx + laneOffset;
+    if (outIdx < uQuadCapacity) {
+        quads[uQuadBaseOffset + outIdx] = packLodQuad(face, w, h, pos, matId, biomeId, light, flags);
+    }
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..31 (one row index inside slice)
+    uint sliceIdx = gl_WorkGroupID.x;  // 0..31
+    uint face = gl_WorkGroupID.y;      // 0..5
+
+    if (sliceIdx >= BRICK_DIM || face >= 6u) {
+        return;
+    }
+
+    // Build 32x32 exposed face mask for this (face, sliceIdx)
+    for (uint u = 0u; u < BRICK_DIM; u++) {
+        uint v = tid;
+        ivec3 p;
+        ivec3 nOffset;
+
+        if (face == 0u)      { p = ivec3(int(u), int(sliceIdx), int(v)); nOffset = ivec3(0, -1, 0); }
+        else if (face == 1u) { p = ivec3(int(u), int(sliceIdx), int(v)); nOffset = ivec3(0,  1, 0); }
+        else if (face == 2u) { p = ivec3(int(u), int(v), int(sliceIdx)); nOffset = ivec3(0,  0, -1); }
+        else if (face == 3u) { p = ivec3(int(u), int(v), int(sliceIdx)); nOffset = ivec3(0,  0,  1); }
+        else if (face == 4u) { p = ivec3(int(sliceIdx), int(v), int(u)); nOffset = ivec3(-1, 0,  0); }
+        else                 { p = ivec3(int(sliceIdx), int(v), int(u)); nOffset = ivec3( 1, 0,  0); }
+
+        uint cur = readVoxel(p.x, p.y, p.z);
+        uint curMat = cur & 0xFFFFu;
+        uint nb = readVoxel(p.x + nOffset.x, p.y + nOffset.y, p.z + nOffset.z);
+        uint nbMat = nb & 0xFFFFu;
+
+        bool exposed = false;
+        if (curMat != 0u) {
+            // Suppress artificial vertical skirt/cutout walls on outer brick borders (x=0/31, z=0/31)
+            // so adjacent bricks never look like disconnected floating concrete blocks!
+            bool onOuterSideBorder =
+                (face == 2u && sliceIdx == 0u) ||
+                (face == 3u && sliceIdx == BRICK_DIM - 1u) ||
+                (face == 4u && sliceIdx == 0u) ||
+                (face == 5u && sliceIdx == BRICK_DIM - 1u) ||
+                (face == 0u && sliceIdx == 0u) ||
+                (face == 1u && sliceIdx == BRICK_DIM - 1u && (curMat == 1u || curMat == 9u || curMat == 10u));
+            if (!onOuterSideBorder) {
+                if (isTranslucentMat(curMat)) {
+                    exposed = (nbMat == 0u);
+                } else {
+                    exposed = !isSolidOrOpaque(nb);
+                }
+            }
+        }
+        sSliceData[v * BRICK_DIM + u] = exposed ? cur : 0u;
+    }
+
+    barrier();
+
+    // Row-parallel greedy merge: each lane tid merges its horizontal row (width up to 32)
+    uint v = tid;
+    uint u = 0u;
+    while (u < BRICK_DIM) {
+        uint val = sSliceData[v * BRICK_DIM + u];
+        if (val == 0u) {
+            u++;
+            continue;
+        }
+        uint w = 1u;
+        while (u + w < BRICK_DIM && sSliceData[v * BRICK_DIM + (u + w)] == val) {
+            w++;
+        }
+
+        uvec3 pos;
+        if (face == 0u || face == 1u)      pos = uvec3(u, sliceIdx, v);
+        else if (face == 2u || face == 3u) pos = uvec3(u, v, sliceIdx);
+        else                               pos = uvec3(sliceIdx, v, u);
+
+        emitQuad(face, w, 1u, pos, val);
+        u += w;
+    }
+
+    barrier();
+    // Write final quadCount directly into BrickMetaBuffer (zero CPU readback!)
+    if (tid == 0u) {
+        uint clamped = min(quadCount, uQuadCapacity);
+        bricks[uBrickIdx].pageAndCounts.y = clamped;
+    }
+}

@@ -48,10 +48,25 @@ public final class LodNodeKey {
         );
     }
 
-    /**
-     * World-space step size in blocks for a single voxel at this LOD level.
-     */
+    /** World-space step size in blocks for a single voxel at this LOD level. */
     public static int voxelSizeBlocks(int lodLevel) {
         return 1 << lodLevel;
+    }
+
+    /** World-space edge size in blocks of a 32x32x32 brick at this LOD level. */
+    public static int brickWorldSizeBlocks(int lodLevel) {
+        return LodOctreeManager.SECTION_VOXELS * voxelSizeBlocks(lodLevel);
+    }
+
+    public static int worldOriginX(long key) {
+        return unpackX(key) * brickWorldSizeBlocks(unpackLod(key));
+    }
+
+    public static int worldOriginY(long key) {
+        return unpackY(key) * brickWorldSizeBlocks(unpackLod(key));
+    }
+
+    public static int worldOriginZ(long key) {
+        return unpackZ(key) * brickWorldSizeBlocks(unpackLod(key));
     }
 }

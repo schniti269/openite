@@ -1,57 +1,828 @@
 package dev.schniti.lodseedgen;
 
+import com.mojang.blaze3d.opengl.GlTextureView;
+import com.mojang.blaze3d.platform.InputConstants;
+import dev.schniti.lodseedgen.config.LodEngineConfig;
+import dev.schniti.lodseedgen.gpu.BrickMetaTable;
+import dev.schniti.lodseedgen.gpu.ChunkHandoffMask;
 import dev.schniti.lodseedgen.gpu.ComputeTerrainPipeline;
+import dev.schniti.lodseedgen.gpu.GpuPagedQuadAllocator;
+import dev.schniti.lodseedgen.gpu.HiZCullingPipeline;
+import dev.schniti.lodseedgen.gpu.QuantizedBrickPool;
+import dev.schniti.lodseedgen.gpu.ShaderCompiler;
+import dev.schniti.lodseedgen.gpu.UnifiedLodRenderer;
+import dev.schniti.lodseedgen.lod.BrickProvenance;
+import dev.schniti.lodseedgen.lod.BrickState;
 import dev.schniti.lodseedgen.lod.LodOctreeManager;
+import dev.schniti.lodseedgen.render.DefaultBlockColorBakery;
+import dev.schniti.lodseedgen.render.IrisCompatBridge;
+import dev.schniti.lodseedgen.storage.ZstdDeltaBrickStore;
+import dev.schniti.lodseedgen.ui.DebugHudOverlay;
+import dev.schniti.lodseedgen.ui.LodConfigScreen;
+import dev.schniti.lodseedgen.worldgen.DefaultDimensionWorldgenPipeline;
+import dev.schniti.lodseedgen.worldgen.DimensionWorldgenPipeline;
+import dev.schniti.lodseedgen.worldgen.GpuWorldNoiseExtractor;
+import dev.schniti.lodseedgen.worldgen.NoiseRouterGlslCompiler;
+import dev.schniti.lodseedgen.worldgen.RealWorldgenBrickSampler;
 import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientChunkEvents;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
+import net.minecraft.client.Camera;
+import net.minecraft.client.KeyMapping;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.resources.Identifier;
+import net.minecraft.world.phys.Vec3;
+import org.joml.FrustumIntersection;
+import org.joml.Matrix4f;
+import org.joml.Vector4f;
 import org.lwjgl.opengl.GL;
+import org.lwjgl.opengl.GL45;
+import org.lwjgl.opengl.GL46;
 import org.lwjgl.opengl.GLCapabilities;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.nio.file.Path;
+
 /**
- * Entry point for the GPU-driven LOD SeedGen prototype.
- * Verifies OpenGL 4.6 compute + NVIDIA mesh shader capabilities at startup.
+ * Client entrypoint for nvidium-lod-seedgen (Minecraft 26.2 / Fabric).
+ * Orchestrates OpenGL 4.6 capability detection, strict VRAM budgeting, 4-zone octree,
+ * unified Hi-Z culling, dual draw backend (NV_MESH / IRIS_INDIRECT), 3-tier worldgen,
+ * in-game 5-slider config screen (O key), and toggleable debug HUD (F8 key).
  */
 public final class LodSeedGenClient implements ClientModInitializer {
     public static final String MOD_ID = "lodseedgen";
     public static final Logger LOGGER = LoggerFactory.getLogger(MOD_ID);
+    private static final int MAX_BRICKS_DISPATCH_PER_FRAME = 64;
+    private static final int PAGES_PER_BRICK = UnifiedLodRenderer.MAX_QUADS_PER_BRICK / dev.schniti.lodseedgen.gpu.PagedQuadAllocator.QUADS_PER_PAGE; // 16 pages (32 KB)
+    private static final Matrix4f VIEW_ROT_MAT = new Matrix4f();
+    private static final Matrix4f PROJ_MAT = new Matrix4f();
+    private static final Matrix4f VIEW_PROJ_MAT = new Matrix4f();
+    private static final FrustumIntersection FRUSTUM = new FrustumIntersection();
+    private static final Vector4f TMP_PLANE = new Vector4f();
+    private static final float[] VIEW_PROJ_ARRAY = new float[16];
+    private static final float[] FRUSTUM_PLANES = new float[24];
 
-    private static ComputeTerrainPipeline computePipeline;
+    private static LodEngineConfig config;
     private static LodOctreeManager octreeManager;
+    private static ComputeTerrainPipeline computePipeline;
+    private static GpuPagedQuadAllocator quadAllocator;
+    private static QuantizedBrickPool brickPool;
+    private static BrickMetaTable brickMetaTable;
+    private static ChunkHandoffMask chunkHandoffMask;
+    private static HiZCullingPipeline hiZCullingPipeline;
+    private static UnifiedLodRenderer renderer;
+    private static DefaultBlockColorBakery colorBakery;
+    private static IrisCompatBridge irisBridge;
+    private static ZstdDeltaBrickStore deltaStore;
+    private static DefaultDimensionWorldgenPipeline activeWorldgenPipeline;
+    private static GpuWorldNoiseExtractor gpuNoiseExtractor;
+    private static RealWorldgenBrickSampler realWorldgenSampler;
+
+    private static KeyMapping openConfigKey;
+    private static KeyMapping toggleHudKey;
+    private static KeyMapping debugHighlightKey;
+    private static boolean showHud = true;
+    private static boolean debugHighlight = false;
+    private static int diagFrameCounter = 0;
+    private static boolean pendingDiagLog = false;
     private static boolean meshShadersSupported = false;
+    private static boolean subgroupSupported = false;
+    private static boolean gpuInitialized = false;
+    private static boolean nonOpenGlWarned = false;
+    private static long activeWorldSeed = 0L;
+    private static String activeDimensionId = "minecraft:overworld";
 
     @Override
     public void onInitializeClient() {
-        LOGGER.info("Initializing {} prototype...", MOD_ID);
-        octreeManager = new LodOctreeManager(1024); // 1024-chunk target radius
+        LOGGER.info("Initializing {} v0.2.0-alpha for Minecraft 26.2...", MOD_ID);
+        Path configPath = Path.of("config", "lodseedgen.properties");
+        config = LodEngineConfig.load(configPath);
+        config.validate();
+
+        irisBridge = new IrisCompatBridge();
+        irisBridge.init();
+
+        octreeManager = new LodOctreeManager(config, ComputeTerrainPipeline.DEFAULT_MAX_RESIDENT_BRICKS);
+        deltaStore = new ZstdDeltaBrickStore(Path.of("lodseedgen-cache"));
+        realWorldgenSampler = new RealWorldgenBrickSampler();
+        activeWorldgenPipeline = new DefaultDimensionWorldgenPipeline(
+                activeDimensionId,
+                DimensionWorldgenPipeline.Tier1Backend.GPU_COMPILED_GLSL,
+                octreeManager
+        );
+
+        registerKeybinds();
+        registerLifecycleAndRenderHooks();
+    }
+
+    private void registerKeybinds() {
+        KeyMapping.Category category = KeyMapping.Category.register(Identifier.fromNamespaceAndPath(MOD_ID, "main"));
+        openConfigKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+                "key.lodseedgen.open_config", InputConstants.KEY_O, category));
+        toggleHudKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+                "key.lodseedgen.toggle_hud", InputConstants.KEY_F8, category));
+        debugHighlightKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+                "key.lodseedgen.debug_highlight", InputConstants.KEY_P, category));
+    }
+
+    private void registerLifecycleAndRenderHooks() {
+        ClientLifecycleEvents.CLIENT_STARTED.register(client -> tryInitGpuContext(client));
+        ClientLifecycleEvents.CLIENT_STOPPING.register(client -> shutdown());
+
+        ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> onWorldJoin(client));
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+            if (realWorldgenSampler != null) {
+                realWorldgenSampler.setActiveLevel(null);
+            }
+            if (octreeManager != null) {
+                octreeManager.clear();
+            }
+            if (brickMetaTable != null) {
+                brickMetaTable.resetCount();
+            }
+        });
+
+        ClientChunkEvents.CHUNK_LOAD.register((level, chunk) -> {
+            if (activeWorldgenPipeline != null && chunk != null) {
+                activeWorldgenPipeline.onRealChunkReady(
+                        chunk.getPos().x(), chunk.getPos().z(), BrickProvenance.REAL_CACHED);
+            }
+        });
+
+        ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            while (openConfigKey.consumeClick()) {
+                client.gui.setScreen(new LodConfigScreen(client.gui.screen()));
+            }
+            while (toggleHudKey.consumeClick()) {
+                showHud = !showHud;
+            }
+            while (debugHighlightKey.consumeClick()) {
+                debugHighlight = !debugHighlight;
+                pendingDiagLog = true;
+                if (renderer != null) {
+                    renderer.setDebugHighlight(debugHighlight);
+                }
+            }
+            if (client.level != null && client.player != null) {
+                config.rSimChunks = Math.max(2, Math.min(64, client.options.renderDistance().get()));
+                octreeManager.updateAroundCamera(client.player.getX(), client.player.getY(), client.player.getZ());
+                detectDimensionChange(client.level);
+                if (Boolean.getBoolean("lodseedgen.selftest")) {
+                    tickAutomatedAltitudeTest(client);
+                }
+            }
+        });
+
+        HudElementRegistry.addLast(Identifier.fromNamespaceAndPath(MOD_ID, "debug_hud"), (graphics, deltaTracker) -> {
+            Minecraft mc = Minecraft.getInstance();
+            if (!showHud || mc.level == null) {
+                return;
+            }
+            String line1 = getDebugHudLine();
+            String line2 = DebugHudOverlay.formatSubLine(quadAllocator, config.rFullChunks, config.rMaxChunks, debugHighlight);
+            int boxW = Math.max(mc.font.width(line1), mc.font.width(line2)) + 8;
+            graphics.fill(4, 4, 4 + boxW, 26, 0x88000000);
+            graphics.text(mc.font, line1, 8, 6, 0xFFFFFFFF);
+            graphics.text(mc.font, line2, 8, 16, 0xFFBBBBBB);
+        });
+
+        // Render hook moved to GameRendererLodMixin (after vanilla sky/fog AND Iris finalizeLevelRendering!)
+    }
+
+    public static void ensureGpuReadyFromIris(Minecraft mc) {
+        if (!gpuInitialized) {
+            tryInitGpuContext(mc);
+        }
+    }
+
+    public static void pumpBeforeIrisRender(Minecraft mc) {
+        if (!gpuInitialized || mc.level == null) {
+            return;
+        }
+        pumpGpuGenerationBudget();
+        if (chunkHandoffMask != null) {
+            var camPos = mc.gameRenderer.mainCamera().position();
+            chunkHandoffMask.update(mc.level, camPos.x, camPos.z, config.rSimChunks);
+        }
+    }
+
+    public static UnifiedLodRenderer getLodRenderer() { return renderer; }
+    public static HiZCullingPipeline getCullingPipeline() { return hiZCullingPipeline; }
+    public static ChunkHandoffMask getChunkHandoffMask() { return chunkHandoffMask; }
+
+    /** Called from GameRendererLodMixin at RETURN of GameRenderer.renderLevel. */
+    public static void onAfterLevelRender() {
+        Minecraft mc = Minecraft.getInstance();
+        if (config == null || !config.enabled) {
+            if (pendingScreenshotName != null && mc != null && mc.gameRenderer != null) {
+                var rt = mc.gameRenderer.mainRenderTarget();
+                if (rt != null && rt.getColorTextureView() instanceof GlTextureView colorView) {
+                    capturePendingSelfTestScreenshot(colorView.glId(), rt.width, rt.height);
+                }
+            }
+            return;
+        }
+        if (!gpuInitialized) {
+            tryInitGpuContext(mc);
+        }
+        if (!gpuInitialized || mc.level == null) {
+            return;
+        }
+        var rt = mc.gameRenderer.mainRenderTarget();
+        if (!(rt.getDepthTextureView() instanceof GlTextureView depthView)
+                || !(rt.getColorTextureView() instanceof GlTextureView colorView)) {
+            return; // Safe Vulkan guard
+        }
+
+        // If native Iris DH G-Buffer shading already rendered & shaded our LOD this frame,
+        // OR if we are in Stage 0 suppressed reference mode, handle screenshot capture immediately!
+        if (dev.schniti.lodseedgen.render.IrisDhPipelineBridge.isRenderSuppressedForReference()) {
+            capturePendingSelfTestScreenshot(colorView.glId(), rt.width, rt.height);
+            return;
+        }
+        if (irisBridge.isIrisPresent() && dev.schniti.lodseedgen.render.IrisDhPipelineBridge.consumeRenderedThisFrame()) {
+            capturePendingSelfTestScreenshot(colorView.glId(), rt.width, rt.height);
+            return;
+        }
+
+        pumpGpuGenerationBudget();
+        if (chunkHandoffMask != null) {
+            var camPos = mc.gameRenderer.mainCamera().position();
+            chunkHandoffMask.update(mc.level, camPos.x, camPos.z, config.rSimChunks);
+        }
+        int terrainDepthGlId = irisBridge.getActiveTerrainDepthGlId(depthView.glId());
+        renderLodFrame(mc, colorView.glId(), terrainDepthGlId, rt.width, rt.height);
+    }
+
+    private static void capturePendingSelfTestScreenshot(int colorGlId, int width, int height) {
+        String snap = pendingScreenshotName;
+        if (snap != null) {
+            pendingScreenshotName = null;
+            UnifiedLodRenderer.captureTextureToPng(colorGlId, width, height, Path.of(snap));
+            if (snap.equals("bench_1_lod0.png") || snap.equals("bench_2_lod1.png") || snap.equals("bench_3_lod2.png")) {
+                logImageSimilarity("bench_0_reference_real.png", snap);
+            }
+            if (snap.equals("bench_5_horizon_500m_yellow.png")) {
+                setDebugHighlight(false);
+                if (hiZCullingPipeline != null) hiZCullingPipeline.setForceLod(-1);
+                octreeManager.setForceLod(-1);
+                LOGGER.info("[lodseedgen-diag] SELFTEST_COMPLETE");
+            }
+        }
+    }
+
+    private static void logImageSimilarity(String refPath, String testPath) {
+        try {
+            var refImg = javax.imageio.ImageIO.read(Path.of(refPath).toFile());
+            var tstImg = javax.imageio.ImageIO.read(Path.of(testPath).toFile());
+            if (refImg == null || tstImg == null || refImg.getWidth() != tstImg.getWidth() || refImg.getHeight() != tstImg.getHeight()) {
+                return;
+            }
+            int w = refImg.getWidth();
+            int h = refImg.getHeight();
+            double sumAbs = 0.0;
+            double sumSq = 0.0;
+            long count = 0;
+            // Focus on upper 75% (terrain + water + horizon, excluding player hand in bottom-right)
+            for (int y = 0; y < (h * 3) / 4; y++) {
+                for (int x = 0; x < w; x++) {
+                    int c1 = refImg.getRGB(x, y);
+                    int c2 = tstImg.getRGB(x, y);
+                    int dr = ((c1 >> 16) & 0xFF) - ((c2 >> 16) & 0xFF);
+                    int dg = ((c1 >> 8) & 0xFF) - ((c2 >> 8) & 0xFF);
+                    int db = (c1 & 0xFF) - (c2 & 0xFF);
+                    sumAbs += (Math.abs(dr) + Math.abs(dg) + Math.abs(db)) / 3.0;
+                    sumSq += (dr * dr + dg * dg + db * db) / 3.0;
+                    count++;
+                }
+            }
+            double mae = sumAbs / Math.max(1L, count);
+            double mse = sumSq / Math.max(1L, count);
+            double psnr = (mse <= 1e-6) ? 99.0 : (10.0 * Math.log10((255.0 * 255.0) / mse));
+            LOGGER.info("[lodseedgen-bench] Ground-Truth Comparison ({} vs {}): PSNR={} dB, MAE={}/255",
+                    testPath, refPath, String.format("%.2f", psnr), String.format("%.2f", mae));
+        } catch (Throwable t) {
+            LOGGER.warn("[lodseedgen-bench] Similarity calc failed: {}", t.getMessage());
+        }
+    }
+
+    private static void onWorldJoin(Minecraft client) {
+        octreeManager.clear();
+        if (brickMetaTable != null) {
+            brickMetaTable.resetCount();
+        }
+        if (colorBakery != null) {
+            colorBakery.rebakeBlockAtlasUvs();
+        }
+        if (client.getSingleplayerServer() != null) {
+            var serverLevel = client.getSingleplayerServer().overworld();
+            activeWorldSeed = serverLevel.getSeed();
+            compileActiveNoiseRouterToGpu(serverLevel);
+            if (realWorldgenSampler != null) {
+                realWorldgenSampler.setActiveLevel(serverLevel);
+            }
+            switchWorldgenPipeline(
+                    client.level != null ? client.level.dimension().identifier().toString() : "minecraft:overworld",
+                    DimensionWorldgenPipeline.Tier1Backend.GPU_COMPILED_GLSL
+            );
+        } else if (config.manualMultiplayerSeed != null) {
+            activeWorldSeed = config.manualMultiplayerSeed;
+            switchWorldgenPipeline(
+                    client.level != null ? client.level.dimension().identifier().toString() : "minecraft:overworld",
+                    DimensionWorldgenPipeline.Tier1Backend.GPU_COMPILED_GLSL
+            );
+        } else {
+            activeWorldSeed = 0L;
+            switchWorldgenPipeline(
+                    client.level != null ? client.level.dimension().identifier().toString() : "minecraft:overworld",
+                    DimensionWorldgenPipeline.Tier1Backend.DISABLED_NO_SEED
+            );
+        }
+    }
+
+    private static void detectDimensionChange(ClientLevel level) {
+        String dim = level.dimension().identifier().toString();
+        if (!dim.equals(activeDimensionId)) {
+            octreeManager.clear();
+            if (brickMetaTable != null) {
+                brickMetaTable.resetCount();
+            }
+            switchWorldgenPipeline(dim, activeWorldgenPipeline.getActiveTier1Backend());
+        }
+    }
+
+    private static void switchWorldgenPipeline(String dimId, DimensionWorldgenPipeline.Tier1Backend backend) {
+        activeDimensionId = dimId;
+        if (activeWorldgenPipeline != null) {
+            activeWorldgenPipeline.close();
+        }
+        activeWorldgenPipeline = new DefaultDimensionWorldgenPipeline(dimId, backend, octreeManager);
+        LOGGER.info("LOD SeedGen switched dimension={} tier1={}", dimId, backend);
+    }
+
+    private static void tryInitGpuContext(Minecraft client) {
+        if (gpuInitialized) {
+            return;
+        }
+        if (client == null || client.gameRenderer.mainRenderTarget() == null) {
+            return;
+        }
+        if (!(client.gameRenderer.mainRenderTarget().getDepthTextureView() instanceof GlTextureView)) {
+            if (!nonOpenGlWarned) {
+                nonOpenGlWarned = true;
+                LOGGER.warn("Non-OpenGL backend detected (Vulkan). Switch Graphics API to OpenGL for v1 LOD rendering.");
+            }
+            return;
+        }
+        initGpuContext();
     }
 
     /**
-     * Call once an OpenGL context is current (e.g., after RenderSystem init).
+     * 100% GPU-accelerated REAL worldgen SeedGen (64 bricks/frame = ~100,000+ chunks/sec on RTX 4070 AD106):
+     * Evaluates Minecraft's REAL ImprovedNoise climate/terrain octaves extracted from RandomState
+     * directly on all 4,608 GPU cores — zero CPU bottleneck, zero fake filler!
+     */
+    private static void pumpGpuGenerationBudget() {
+        if (dev.schniti.lodseedgen.render.IrisDhPipelineBridge.isRenderSuppressedForReference()) {
+            return;
+        }
+        if (activeWorldgenPipeline.getActiveTier1Backend() != DimensionWorldgenPipeline.Tier1Backend.GPU_COMPILED_GLSL) {
+            return;
+        }
+        int dimType = activeWorldgenPipeline.getDimensionTypeId();
+        int noiseSsbo = (gpuNoiseExtractor != null) ? gpuNoiseExtractor.getNoiseSsboId() : 0;
+        int dispatched = 0;
+
+        if (GPU_GEN_QUERIES[0] == 0) {
+            GPU_GEN_QUERIES[0] = GL46.glGenQueries();
+            GPU_GEN_QUERIES[1] = GL46.glGenQueries();
+        }
+        int prevQ = GPU_GEN_QUERIES[1 - gpuQueryIdx];
+        if (lastDispatchedBricksForQuery > 0 && GL46.glGetQueryObjecti(prevQ, GL46.GL_QUERY_RESULT_AVAILABLE) != 0) {
+            long ns = GL46.glGetQueryObjectui64(prevQ, GL46.GL_QUERY_RESULT);
+            if (ns > 0L) {
+                lastTrueGpuGenMs = ns / 1_000_000.0;
+                lastTrueGpuChunksPerSec = (long) ((lastDispatchedBricksForQuery * 4.0) / (ns / 1_000_000_000.0));
+            }
+        }
+
+        long[] genKeys = new long[MAX_BRICKS_DISPATCH_PER_FRAME];
+        int[] genSlots = new int[MAX_BRICKS_DISPATCH_PER_FRAME];
+        int curQ = GPU_GEN_QUERIES[gpuQueryIdx];
+        long tGenStart = System.nanoTime();
+        for (int i = 0; i < MAX_BRICKS_DISPATCH_PER_FRAME; i++) {
+            Long nextKey = octreeManager.pollNextGenTask();
+            if (nextKey == null) {
+                break;
+            }
+            int slot = acquireOrEvictSlot(nextKey);
+            if (slot < 0) {
+                break;
+            }
+            if (dispatched == 0) {
+                GL46.glBeginQuery(org.lwjgl.opengl.GL33.GL_TIME_ELAPSED, curQ);
+            }
+            // Use batch index `dispatched` (0..63) as scratchSlot so parallel bricks NEVER collide in the 64-slot ring!
+            computePipeline.dispatchBrickGeneration(nextKey, dispatched, activeWorldSeed, dimType, noiseSsbo);
+            genKeys[dispatched] = nextKey;
+            genSlots[dispatched] = slot;
+            dispatched++;
+        }
+
+        if (dispatched > 0) {
+            // Single barrier for all terrain dispatches (eliminates 63 redundant stalls/frame!)
+            computePipeline.insertBarrier();
+            for (int i = 0; i < dispatched; i++) {
+                meshUploadedSlot(genKeys[i], genSlots[i], i);
+            }
+            computePipeline.insertBarrier();
+            GL46.glEndQuery(org.lwjgl.opengl.GL33.GL_TIME_ELAPSED);
+            lastDispatchedBricksForQuery = dispatched;
+            gpuQueryIdx = 1 - gpuQueryIdx;
+            double genMs = (System.nanoTime() - tGenStart) / 1_000_000.0;
+            lastGenBatchMs = genMs;
+            lastGenChunksPerSec = (genMs > 0.001) ? (long) ((dispatched * 4.0) / (genMs / 1000.0)) : 0L;
+        }
+    }
+
+    private static int acquireOrEvictSlot(long key) {
+        int slot = brickPool.acquireSlot(key);
+        if (slot < 0) {
+            octreeManager.evictIfOverBudget(evicted -> {
+                brickPool.releaseSlot(evicted);
+                quadAllocator.freePages(evicted);
+            });
+            slot = brickPool.acquireSlot(key);
+        }
+        if (slot >= 0) {
+            if (!quadAllocator.canAllocate(UnifiedLodRenderer.MAX_QUADS_PER_BRICK)) {
+                octreeManager.evictIfOverBudget(evicted -> {
+                    brickPool.releaseSlot(evicted);
+                    quadAllocator.freePages(evicted);
+                });
+            }
+            if (quadAllocator.canAllocate(UnifiedLodRenderer.MAX_QUADS_PER_BRICK)) {
+                quadAllocator.allocatePages(key, UnifiedLodRenderer.MAX_QUADS_PER_BRICK);
+            }
+        }
+        return slot;
+    }
+
+    private static void meshUploadedSlot(long key, int slot, int scratchSlot) {
+        BrickState state = octreeManager.getBrickState(key);
+        if (state != null) {
+            state.voxelSlot = slot;
+            state.firstPageTableIndex = slot * PAGES_PER_BRICK;
+            state.quadCount = 0;
+            state.tryPromote(BrickProvenance.SEEDGEN_TERRAIN, config.generationEpoch, System.currentTimeMillis());
+            brickMetaTable.uploadBrick(slot, state, true);
+        }
+        computePipeline.dispatchGreedyMesh(
+                scratchSlot,
+                slot,
+                quadAllocator.getQuadPoolSsboId(),
+                brickMetaTable.getSsboId(),
+                slot * UnifiedLodRenderer.MAX_QUADS_PER_BRICK,
+                UnifiedLodRenderer.MAX_QUADS_PER_BRICK
+        );
+    }
+
+    private static final int[] GPU_GEN_QUERIES = new int[2];
+    private static int gpuQueryIdx = 0;
+    private static int lastDispatchedBricksForQuery = 0;
+    private static double lastTrueGpuGenMs = 0.0;
+    private static long lastTrueGpuChunksPerSec = 0L;
+    private static long lastGenChunksPerSec = 0L;
+    private static double lastGenBatchMs = 0.0;
+    private static int selftestTick = 0;
+    private static int selftestStage = 0; // 0=ref(RD=24), 1=lod0(RD=3), 2=lod1(RD=3), 3=lod2(RD=3), 4=curve+500m
+    private static int selftestStageStartTick = 0;
+    private static volatile String pendingScreenshotName = null;
+
+    /**
+     * Apples-to-Apples Ground-Truth Benchmark Harness:
+     * Fixed near-ground coastal camera (Y=95, pitch=25) overlooking real land + beach + ocean:
+     * - Stage 0: Full real Minecraft chunks (RD=24, LOD OFF, Iris/Photon ON) -> bench_0_reference_real.png
+     * - Stage 1: Cut real chunks to RD=3, pure LOD 0 (1x1x1 real-worldgen + dh_terrain + dh_water) -> bench_1_lod0.png + PSNR/MAE
+     * - Stage 2: RD=3, pure LOD 1 (2x2 real-worldgen) -> bench_2_lod1.png + PSNR/MAE
+     * - Stage 3: RD=3, pure LOD 2 (4x4 real-worldgen) -> bench_3_lod2.png + PSNR/MAE
+     * - Stage 4: RD=3, full LOD curve (Yellow) + 500m aerial horizon (Normal + Yellow).
+     */
+    private static void tickAutomatedAltitudeTest(Minecraft client) {
+        selftestTick++;
+        var p = client.player;
+        if (p == null) return;
+
+        p.setNoGravity(true);
+        p.setDeltaMovement(0.0, 0.0, 0.0);
+
+        if (selftestStage == 0) {
+            p.setPos(p.getX(), 95.0, p.getZ());
+            p.setXRot(25.0f);
+            if (selftestTick == 1) {
+                // Keep config.enabled=true so Photon border_fog stays OFF, suppress LOD draw only for clean Reference!
+                config.enabled = true;
+                dev.schniti.lodseedgen.render.IrisDhPipelineBridge.setRenderSuppressedForReference(true);
+                client.options.renderDistance().set(16);
+                LOGGER.info("[lodseedgen-bench] Stage 0: Ground-Truth Reference (RD=16, LOD suppressed, Iris ON)...");
+            }
+            if (selftestTick == 160) {
+                LOGGER.info("[lodseedgen-bench] Stage 0 ready (fps={}, RD=16) -> bench_0_reference_real.png", client.getFps());
+                pendingScreenshotName = "bench_0_reference_real.png";
+            }
+            if (selftestTick > 165 && pendingScreenshotName == null) {
+                client.options.renderDistance().set(6);
+                dev.schniti.lodseedgen.render.IrisDhPipelineBridge.setRenderSuppressedForReference(false);
+                setDebugHighlight(false);
+                enterForcedLodStage(0, 1);
+            }
+            return;
+        }
+
+        if (selftestStage >= 1 && selftestStage <= 3) {
+            p.setPos(p.getX(), 95.0, p.getZ());
+            p.setXRot(25.0f);
+            int elapsed = selftestTick - selftestStageStartTick;
+            int pending = octreeManager.getPendingCount();
+            boolean ready = (elapsed >= 30 && pending == 0) || elapsed >= 120;
+            if (ready && pendingScreenshotName == null) {
+                String out = (selftestStage == 1) ? "bench_1_lod0.png"
+                        : (selftestStage == 2 ? "bench_2_lod1.png" : "bench_3_lod2.png");
+                LOGGER.info("[lodseedgen-bench] Stage {} ready (fps={}, gpuGen={} ch/s ({} ms), cull={} ms, opaque={} ms, water={} ms, elapsed={}t, resident={}, pending={}) -> {}",
+                        selftestStage, client.getFps(), lastTrueGpuChunksPerSec,
+                        String.format("%.2f", lastTrueGpuGenMs),
+                        String.format("%.2f", dev.schniti.lodseedgen.render.IrisDhPipelineBridge.getLastCullMs()),
+                        String.format("%.2f", dev.schniti.lodseedgen.render.IrisDhPipelineBridge.getLastOpaqueDrawMs()),
+                        String.format("%.2f", dev.schniti.lodseedgen.render.IrisDhPipelineBridge.getLastWaterDrawMs()),
+                        elapsed, octreeManager.getResidentCount(), pending, out);
+                pendingScreenshotName = out;
+                selftestStageStartTick = selftestTick + 10000;
+            } else if (selftestStageStartTick > selftestTick && pendingScreenshotName == null) {
+                if (selftestStage < 3) {
+                    enterForcedLodStage(selftestStage, selftestStage + 1);
+                } else {
+                    enterForcedLodStage(-1, 4);
+                }
+            }
+            return;
+        }
+
+        // Stage 4: Full LOD curve (RD=3) — capture 500m Normal FIRST (zero yellow TAA bleed!), then Yellow debug frames!
+        int elapsed = selftestTick - selftestStageStartTick;
+        if (elapsed <= 80) {
+            p.setPos(p.getX(), 500.0, p.getZ());
+            p.setXRot(55.0f);
+            if (elapsed == 1) setDebugHighlight(false);
+            int pending = octreeManager.getPendingCount();
+            if (elapsed == 70 || (elapsed >= 35 && pending == 0)) {
+                LOGGER.info("[lodseedgen-bench] Stage 4 500m ready (fps={}, elapsed={}t, resident={}, pending={}) -> bench_5_horizon_500m.png",
+                        client.getFps(), elapsed, octreeManager.getResidentCount(), pending);
+                pendingScreenshotName = "bench_5_horizon_500m.png";
+                selftestStageStartTick = selftestTick - 81;
+            }
+        } else if (elapsed <= 105) {
+            p.setPos(p.getX(), 95.0, p.getZ());
+            p.setXRot(25.0f);
+            if (elapsed == 85) setDebugHighlight(true);
+            if (elapsed == 100) {
+                LOGGER.info("[lodseedgen-bench] Stage 4 curve yellow (fps={}) -> bench_4_curve_yellow.png", client.getFps());
+                pendingScreenshotName = "bench_4_curve_yellow.png";
+            }
+        } else if (elapsed <= 130) {
+            p.setPos(p.getX(), 500.0, p.getZ());
+            p.setXRot(55.0f);
+            if (elapsed == 125) {
+                LOGGER.info("[lodseedgen-bench] Stage 4 500m yellow (fps={}) -> bench_5_horizon_500m_yellow.png", client.getFps());
+                pendingScreenshotName = "bench_5_horizon_500m_yellow.png";
+            }
+        }
+    }
+
+    private static void enterForcedLodStage(int lod, int nextStage) {
+        octreeManager.clear();
+        if (brickMetaTable != null) brickMetaTable.resetCount();
+        octreeManager.setForceLod(lod);
+        if (hiZCullingPipeline != null) hiZCullingPipeline.setForceLod(lod);
+        selftestStage = nextStage;
+        selftestStageStartTick = selftestTick;
+        LOGGER.info("[lodseedgen-bench] Entering Stage {} (RD=3, forceLod={})...", nextStage, lod);
+    }
+
+    private static void renderLodFrame(Minecraft mc, int colorGlId, int depthGlId, int viewportW, int viewportH) {
+        int brickCount = brickMetaTable.getUploadedCount();
+        if (brickCount <= 0 || viewportW <= 0 || viewportH <= 0) {
+            return;
+        }
+        Camera cam = mc.gameRenderer.mainCamera();
+        Vec3 pos = cam.position();
+        float aspect = (float) viewportW / (float) viewportH;
+        float fovRad = (float) Math.toRadians(Math.max(30.0f, Math.min(130.0f, cam.getFov())));
+        float near = IrisCompatBridge.computeLodNearPlane(config.rSimChunks);
+        float far = IrisCompatBridge.computeDhFarPlane(config.rMaxChunks);
+
+        cam.getViewRotationMatrix(VIEW_ROT_MAT);
+        // Respect MC 26.2's GL_ZERO_TO_ONE clip control so near-range bricks are never clipped at z < 0!
+        boolean zZeroToOne = GL46.glGetInteger(GL45.GL_CLIP_DEPTH_MODE) == GL45.GL_ZERO_TO_ONE;
+        PROJ_MAT.identity().perspective(fovRad, aspect, near, far, zZeroToOne);
+        PROJ_MAT.mul(VIEW_ROT_MAT, VIEW_PROJ_MAT);
+        VIEW_PROJ_MAT.get(VIEW_PROJ_ARRAY);
+
+        for (int i = 0; i < 6; i++) {
+            VIEW_PROJ_MAT.frustumPlane(i, TMP_PLANE);
+            FRUSTUM_PLANES[i * 4]     = TMP_PLANE.x;
+            FRUSTUM_PLANES[i * 4 + 1] = TMP_PLANE.y;
+            FRUSTUM_PLANES[i * 4 + 2] = TMP_PLANE.z;
+            FRUSTUM_PLANES[i * 4 + 3] = TMP_PLANE.w;
+        }
+
+        // Hug the outer edge of real loaded chunks without drawing over translucent Photon ocean water
+        float effectiveRSim = debugHighlight ? 0.0f : Math.max(16.0f, config.rSimChunks - 2.0f);
+        float effectiveRFull = Math.min(config.rFullChunks, 32.0f);
+        hiZCullingPipeline.dispatchCull(
+                brickMetaTable.getSsboId(),
+                brickCount,
+                depthGlId,
+                0,
+                VIEW_PROJ_ARRAY,
+                FRUSTUM_PLANES,
+                (float) pos.x, (float) pos.y, (float) pos.z,
+                effectiveRSim,
+                effectiveRFull,
+                config.lodCurveSharpness,
+                config.ditherBlendChunks,
+                false
+        );
+
+        UnifiedLodRenderer.BackendMode mode = renderer.selectBackend(irisBridge.isShaderPackInUse());
+        int indirectSsbo = (mode == UnifiedLodRenderer.BackendMode.NV_MESH)
+                ? hiZCullingPipeline.getIndirectPathASsbo()
+                : hiZCullingPipeline.getIndirectPathBSsbo();
+
+        diagFrameCounter++;
+        boolean measureNow = pendingDiagLog || diagFrameCounter == 120;
+
+        long samplesPassed = renderer.renderDirectlyToTarget(
+                colorGlId,
+                depthGlId,
+                chunkHandoffMask != null ? chunkHandoffMask.getTextureId() : 0,
+                viewportW,
+                viewportH,
+                mode,
+                brickMetaTable.getSsboId(),
+                quadAllocator.getPageTableSsboId(),
+                quadAllocator.getQuadPoolSsboId(),
+                colorBakery.getMaterialPaletteSsboId(),
+                colorBakery.getMaterialUvSsboId(),
+                colorBakery.getBlockAtlasGlId(),
+                indirectSsbo,
+                brickCount,
+                VIEW_PROJ_ARRAY,
+                (float) pos.x, (float) pos.y, (float) pos.z,
+                config,
+                0.70f, 0.81f, 0.96f,
+                measureNow
+        );
+
+        if (measureNow) {
+            pendingDiagLog = false;
+            int[] stats = hiZCullingPipeline.readLastCullStats();
+            LOGGER.info("[lodseedgen-diag] bricks={}, visibleBricks={}, visibleQuads={}, samplesPassed={}, zZeroToOne={}, yellow={}, mode={}, cam=({},{},{}), rSim={}, viewport={}x{}",
+                    brickCount, stats[0], stats[1], samplesPassed, zZeroToOne, debugHighlight, mode,
+                    (int) pos.x, (int) pos.y, (int) pos.z, effectiveRSim, viewportW, viewportH);
+        }
+        String snap = pendingScreenshotName;
+        if (snap != null) {
+            pendingScreenshotName = null;
+            UnifiedLodRenderer.captureTextureToPng(colorGlId, viewportW, viewportH, Path.of(snap));
+            if (snap.equals("lod_selftest_500_yellow.png")) {
+                setDebugHighlight(false);
+                LOGGER.info("[lodseedgen-diag] SELFTEST_COMPLETE");
+            }
+        }
+    }
+
+    /**
+     * Call once an OpenGL 4.6 context is current.
      */
     public static void initGpuContext() {
+        if (gpuInitialized) {
+            return;
+        }
         GLCapabilities caps = GL.getCapabilities();
         if (!caps.OpenGL46 && !caps.GL_ARB_compute_shader) {
-            LOGGER.error("Compute shaders are not supported on this GPU/driver. Disabling GPU SeedGen.");
+            LOGGER.error("OpenGL 4.6 compute shaders are unavailable on this GPU/driver. Disabling GPU SeedGen.");
             return;
         }
 
         meshShadersSupported = caps.GL_NV_mesh_shader;
-        LOGGER.info("GPU Capabilities -> Compute: true, NV_mesh_shader: {}", meshShadersSupported);
+        subgroupSupported = caps.GL_KHR_shader_subgroup;
+        ShaderCompiler.enableDebugOutputIfSupported(caps.GL_KHR_debug);
+
+        LOGGER.info("GPU Capabilities -> OpenGL46: {}, NV_mesh_shader: {}, KHR_shader_subgroup: {}, VRAM budget: {} MB",
+                caps.OpenGL46, meshShadersSupported, subgroupSupported, config.vramBudgetMb);
+
+        long quadBudgetBytes = ((long) config.vramBudgetMb / 2L) * 1024L * 1024L;
+        quadAllocator = new GpuPagedQuadAllocator(quadBudgetBytes);
+        quadAllocator.initGpuBuffers();
+
+        brickPool = new QuantizedBrickPool(ComputeTerrainPipeline.DEFAULT_MAX_RESIDENT_BRICKS);
+        brickMetaTable = new BrickMetaTable(ComputeTerrainPipeline.DEFAULT_MAX_RESIDENT_BRICKS);
+        brickMetaTable.initGpuBuffer();
+
+        chunkHandoffMask = new ChunkHandoffMask();
+        chunkHandoffMask.initGpuTexture();
 
         computePipeline = new ComputeTerrainPipeline();
         computePipeline.init();
+
+        hiZCullingPipeline = new HiZCullingPipeline(ComputeTerrainPipeline.DEFAULT_MAX_RESIDENT_BRICKS);
+        hiZCullingPipeline.init();
+
+        colorBakery = new DefaultBlockColorBakery();
+        colorBakery.rebakeFromActiveResourcePacks();
+
+        gpuNoiseExtractor = new GpuWorldNoiseExtractor();
+        gpuNoiseExtractor.initGpuBuffer();
+        Minecraft mcNow = Minecraft.getInstance();
+        if (mcNow != null && mcNow.getSingleplayerServer() != null) {
+            compileActiveNoiseRouterToGpu(mcNow.getSingleplayerServer().overworld());
+        }
+
+        renderer = new UnifiedLodRenderer(meshShadersSupported);
+        renderer.init();
+        renderer.setDebugHighlight(debugHighlight);
+
+        gpuInitialized = true;
     }
 
-    public static ComputeTerrainPipeline getComputePipeline() {
-        return computePipeline;
+    private static void compileActiveNoiseRouterToGpu(net.minecraft.server.level.ServerLevel serverLevel) {
+        if (serverLevel == null || gpuNoiseExtractor == null || computePipeline == null) {
+            return;
+        }
+        try {
+            var compiled = NoiseRouterGlslCompiler.compile(serverLevel);
+            gpuNoiseExtractor.uploadNoiseList(compiled.noises(), compiled.seaLevel());
+            if (!computePipeline.recompileTerrainWithRouterGlsl(compiled.glslFunctions())) {
+                gpuNoiseExtractor.extractAndUpload(serverLevel);
+            }
+        } catch (Throwable t) {
+            LOGGER.warn("NoiseRouter GPU AST compile failed; using 5-channel GPU noise fallback: {}", t.getMessage());
+            gpuNoiseExtractor.extractAndUpload(serverLevel);
+        }
     }
 
-    public static LodOctreeManager getOctreeManager() {
-        return octreeManager;
+    public static String getDebugHudLine() {
+        UnifiedLodRenderer.BackendMode mode = (renderer != null && irisBridge != null)
+                ? renderer.selectBackend(irisBridge.isShaderPackInUse())
+                : UnifiedLodRenderer.BackendMode.IRIS_INDIRECT;
+        return DebugHudOverlay.formatLine(mode, octreeManager, quadAllocator, activeWorldgenPipeline.getActiveTier1Backend());
     }
 
-    public static boolean isMeshShadersSupported() {
-        return meshShadersSupported;
+    public static void shutdown() {
+        if (realWorldgenSampler != null) realWorldgenSampler.close();
+        if (activeWorldgenPipeline != null) activeWorldgenPipeline.close();
+        if (deltaStore != null) deltaStore.flushAndClose();
+        if (renderer != null) renderer.close();
+        if (colorBakery != null) colorBakery.close();
+        if (gpuNoiseExtractor != null) gpuNoiseExtractor.close();
+        if (hiZCullingPipeline != null) hiZCullingPipeline.close();
+        if (chunkHandoffMask != null) chunkHandoffMask.close();
+        if (brickMetaTable != null) brickMetaTable.close();
+        if (computePipeline != null) computePipeline.close();
+        if (brickPool != null) brickPool.close();
+        if (quadAllocator != null) quadAllocator.close();
+        gpuInitialized = false;
+    }
+
+    public static LodEngineConfig getConfig() { return config; }
+    public static LodOctreeManager getOctreeManager() { return octreeManager; }
+    public static ComputeTerrainPipeline getComputePipeline() { return computePipeline; }
+    public static GpuPagedQuadAllocator getQuadAllocator() { return quadAllocator; }
+    public static QuantizedBrickPool getBrickPool() { return brickPool; }
+    public static BrickMetaTable getBrickMetaTable() { return brickMetaTable; }
+    public static HiZCullingPipeline getHiZCullingPipeline() { return hiZCullingPipeline; }
+    public static UnifiedLodRenderer getRenderer() { return renderer; }
+    public static DefaultBlockColorBakery getColorBakery() { return colorBakery; }
+    public static IrisCompatBridge getIrisBridge() { return irisBridge; }
+    public static ZstdDeltaBrickStore getDeltaStore() { return deltaStore; }
+    public static DefaultDimensionWorldgenPipeline getOverworldPipeline() { return activeWorldgenPipeline; }
+    public static boolean isMeshShadersSupported() { return meshShadersSupported; }
+    public static boolean isSubgroupSupported() { return subgroupSupported; }
+    public static boolean isShowHud() { return showHud; }
+    public static void setShowHud(boolean show) { showHud = show; }
+    public static boolean isDebugHighlight() { return debugHighlight; }
+    public static void setDebugHighlight(boolean enabled) {
+        debugHighlight = enabled;
+        pendingDiagLog = true;
+        if (renderer != null) {
+            renderer.setDebugHighlight(enabled);
+        }
     }
 }

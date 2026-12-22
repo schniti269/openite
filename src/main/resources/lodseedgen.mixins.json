@@ -1,0 +1,17 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "dev.schniti.lodseedgen.mixin",
+  "plugin": "dev.schniti.lodseedgen.mixin.LodMixinPlugin",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "AtmosphericFogMixin",
+    "GameRendererLodMixin",
+    "IrisStandardMacrosMixin",
+    "IrisDHCompatMixin",
+    "IrisPipelineLodMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

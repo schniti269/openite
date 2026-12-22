@@ -1,0 +1,793 @@
+package dev.schniti.lodseedgen.render;
+
+import dev.schniti.lodseedgen.LodSeedGenClient;
+import dev.schniti.lodseedgen.gpu.BrickMetaTable;
+import dev.schniti.lodseedgen.gpu.ChunkHandoffMask;
+import dev.schniti.lodseedgen.gpu.GpuPagedQuadAllocator;
+import dev.schniti.lodseedgen.gpu.HiZCullingPipeline;
+import dev.schniti.lodseedgen.gpu.UnifiedLodRenderer;
+import net.irisshaders.iris.compat.dh.DHCompat;
+import net.irisshaders.iris.gl.blending.BlendModeOverride;
+import net.irisshaders.iris.gl.framebuffer.GlFramebuffer;
+import net.irisshaders.iris.gl.program.ProgramImages;
+import net.irisshaders.iris.gl.program.ProgramSamplers;
+import net.irisshaders.iris.gl.program.ProgramUniforms;
+import net.irisshaders.iris.gl.shader.GlShader;
+import net.irisshaders.iris.gl.shader.ShaderType;
+import net.irisshaders.iris.gl.state.FogMode;
+import net.irisshaders.iris.pipeline.IrisRenderingPipeline;
+import net.irisshaders.iris.pipeline.transform.PatchShaderType;
+import net.irisshaders.iris.pipeline.transform.TransformPatcher;
+import net.irisshaders.iris.samplers.IrisSamplers;
+import net.irisshaders.iris.shaderpack.programs.ProgramSource;
+import net.irisshaders.iris.uniforms.CapturedRenderingState;
+import net.irisshaders.iris.uniforms.CommonUniforms;
+import net.irisshaders.iris.uniforms.builtin.BuiltinReplacementUniforms;
+import net.minecraft.client.Minecraft;
+import org.joml.Matrix3f;
+import org.joml.Matrix4f;
+import org.joml.Matrix4fc;
+import org.joml.Vector4f;
+import org.lwjgl.opengl.GL11;
+import org.lwjgl.opengl.GL20;
+import org.lwjgl.opengl.GL30;
+import org.lwjgl.opengl.GL32;
+import org.lwjgl.opengl.GL33;
+import org.lwjgl.opengl.GL43;
+import org.lwjgl.opengl.GL45;
+import org.lwjgl.opengl.GL46;
+import org.lwjgl.system.MemoryStack;
+
+import java.nio.FloatBuffer;
+import java.util.IdentityHashMap;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Clean-room MIT native Iris 1.11.4 DH G-Buffer + Translucent Water bridge.
+ * - Opaque pass (dh_terrain): runs in beginTranslucents() before deferredRenderer.renderAll(),
+ *   writing solid terrain & real ocean seabed into colortex1 + dhDepthTex1.
+ * - Water pass (dh_water): runs in finalizeLevelRendering() before compositeRenderer.renderAll(),
+ *   writing LOD ocean water into colortex0/1 + dhDepthTex0 so Photon's c1_blend_layers.fsh
+ *   renders full animated water waves, SSR reflections, sun glint, and underwater depth absorption.
+ */
+public final class IrisDhPipelineBridge {
+    private static final int HANDOFF_TEXTURE_UNIT = 14;
+    private static final int ATLAS_TEXTURE_UNIT = 15;
+
+    private static final Map<IrisRenderingPipeline, PipelineBundle> PIPELINES = new IdentityHashMap<>();
+
+    private static int sharedDepthTexOpaque = 0; // dhDepthTex1 (solid terrain + ocean floor seabed)
+    private static int sharedDepthTexFull = 0;   // dhDepthTex0 (solid terrain + translucent water surface)
+    private static int sharedDepthW = 0;
+    private static int sharedDepthH = 0;
+    private static volatile boolean renderedIntoIrisThisFrame = false;
+    private static volatile boolean renderSuppressedForReference = false;
+    private static int lastCulledBrickCount = 0;
+    private static double lastCullMs = 0.0;
+    private static double lastOpaqueDrawMs = 0.0;
+    private static double lastWaterDrawMs = 0.0;
+
+    public static double getLastCullMs() { return lastCullMs; }
+    public static double getLastOpaqueDrawMs() { return lastOpaqueDrawMs; }
+    public static double getLastWaterDrawMs() { return lastWaterDrawMs; }
+
+    public static void setRenderSuppressedForReference(boolean suppressed) {
+        renderSuppressedForReference = suppressed;
+    }
+
+    public static boolean isRenderSuppressedForReference() {
+        return renderSuppressedForReference;
+    }
+
+    private static final class PassProgram {
+        final int programId;
+        final GlFramebuffer framebuffer;
+        final ProgramUniforms uniforms;
+        final ProgramSamplers samplers;
+        final ProgramImages images;
+        final int locModelOffset;
+        final int locModelView;
+        final int locModelViewInv;
+        final int locProjection;
+        final int locProjectionInv;
+        final int locNormalMatrix;
+        final int locCameraPos;
+        final int locDebugHighlight;
+        final int locReverseZ;
+        final int locBlockAtlas;
+        final int locViewportSize;
+
+        PassProgram(int programId, GlFramebuffer framebuffer,
+                    ProgramUniforms uniforms, ProgramSamplers samplers, ProgramImages images) {
+            this.programId = programId;
+            this.framebuffer = framebuffer;
+            this.uniforms = uniforms;
+            this.samplers = samplers;
+            this.images = images;
+            this.locModelOffset = GL20.glGetUniformLocation(programId, "modelOffset");
+            this.locModelView = GL20.glGetUniformLocation(programId, "iris_ModelViewMatrix");
+            this.locModelViewInv = GL20.glGetUniformLocation(programId, "iris_ModelViewMatrixInverse");
+            this.locProjection = GL20.glGetUniformLocation(programId, "iris_ProjectionMatrix");
+            this.locProjectionInv = GL20.glGetUniformLocation(programId, "iris_ProjectionMatrixInverse");
+            this.locNormalMatrix = GL20.glGetUniformLocation(programId, "iris_NormalMatrix");
+            this.locCameraPos = GL20.glGetUniformLocation(programId, "uLodCameraPos");
+            this.locDebugHighlight = GL20.glGetUniformLocation(programId, "uLodDebugHighlight");
+            this.locReverseZ = GL20.glGetUniformLocation(programId, "uLodReverseZ");
+            this.locBlockAtlas = GL20.glGetUniformLocation(programId, "uLodBlockAtlas");
+            this.locViewportSize = GL20.glGetUniformLocation(programId, "uLodViewportSize");
+        }
+
+        void destroy() {
+            if (framebuffer != null) {
+                framebuffer.destroy();
+            }
+            if (programId != 0) {
+                GL20.glDeleteProgram(programId);
+            }
+        }
+    }
+
+    private static final class PipelineBundle {
+        PassProgram opaque;
+        PassProgram water;
+        boolean failed;
+
+        void destroy() {
+            if (opaque != null) opaque.destroy();
+            if (water != null) water.destroy();
+        }
+    }
+
+    private IrisDhPipelineBridge() {}
+
+    public static boolean isActive() {
+        var cfg = LodSeedGenClient.getConfig();
+        return cfg != null && cfg.enabled;
+    }
+
+    public static float getNearPlane() {
+        var cfg = LodSeedGenClient.getConfig();
+        int rSim = (cfg != null) ? cfg.rSimChunks : 12;
+        return Math.max(4.0f, rSim * 2.0f);
+    }
+
+    public static float getFarPlane() {
+        var cfg = LodSeedGenClient.getConfig();
+        int rMax = (cfg != null) ? cfg.rMaxChunks : 1024;
+        return Math.max(2048.0f, rMax * 16.0f * 1.5f);
+    }
+
+    public static int getRenderDistance() {
+        var cfg = LodSeedGenClient.getConfig();
+        int rMax = (cfg != null) ? cfg.rMaxChunks : 1024;
+        return rMax * 16;
+    }
+
+    public static int getDepthTexFullGlId() {
+        return sharedDepthTexFull;
+    }
+
+    public static int getDepthTexOpaqueGlId() {
+        return sharedDepthTexOpaque;
+    }
+
+    public static boolean consumeRenderedThisFrame() {
+        boolean v = renderedIntoIrisThisFrame;
+        renderedIntoIrisThisFrame = false;
+        return v;
+    }
+
+    private static int createDepthTex(int w, int h) {
+        int tex = GL45.glCreateTextures(GL11.GL_TEXTURE_2D);
+        GL45.glTextureStorage2D(tex, 1, GL30.GL_DEPTH_COMPONENT32F, w, h);
+        GL45.glTextureParameteri(tex, GL11.GL_TEXTURE_MIN_FILTER, GL11.GL_NEAREST);
+        GL45.glTextureParameteri(tex, GL11.GL_TEXTURE_MAG_FILTER, GL11.GL_NEAREST);
+        GL45.glTextureParameteri(tex, GL11.GL_TEXTURE_WRAP_S, GL30.GL_CLAMP_TO_EDGE);
+        GL45.glTextureParameteri(tex, GL11.GL_TEXTURE_WRAP_T, GL30.GL_CLAMP_TO_EDGE);
+        return tex;
+    }
+
+    private static void ensureDepthTextures(int w, int h) {
+        if (w <= 0 || h <= 0) {
+            return;
+        }
+        if (sharedDepthTexOpaque != 0 && sharedDepthTexFull != 0 && sharedDepthW == w && sharedDepthH == h) {
+            return;
+        }
+        if (sharedDepthTexOpaque != 0) GL11.glDeleteTextures(sharedDepthTexOpaque);
+        if (sharedDepthTexFull != 0) GL11.glDeleteTextures(sharedDepthTexFull);
+        sharedDepthW = w;
+        sharedDepthH = h;
+        sharedDepthTexOpaque = createDepthTex(w, h);
+        sharedDepthTexFull = createDepthTex(w, h);
+        LodSeedGenClient.LOGGER.info("Allocated Iris DH depth textures opaque={} full={} ({}x{})",
+                sharedDepthTexOpaque, sharedDepthTexFull, w, h);
+    }
+
+    public static void destroyPipeline(IrisRenderingPipeline pipeline) {
+        PipelineBundle bundle = PIPELINES.remove(pipeline);
+        if (bundle != null) {
+            bundle.destroy();
+        }
+    }
+
+    /**
+     * Pass 1 (Opaque Terrain + Real Seabed): called in beginTranslucents() before deferredRenderer.renderAll().
+     */
+    public static void renderOpaqueIntoIris(IrisRenderingPipeline pipeline) {
+        lastCulledBrickCount = 0;
+        if (!isActive() || renderSuppressedForReference) {
+            return;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        if (mc == null || mc.level == null) {
+            return;
+        }
+        LodSeedGenClient.ensureGpuReadyFromIris(mc);
+        UnifiedLodRenderer renderer = LodSeedGenClient.getLodRenderer();
+        HiZCullingPipeline culler = LodSeedGenClient.getCullingPipeline();
+        BrickMetaTable metaTable = LodSeedGenClient.getBrickMetaTable();
+        GpuPagedQuadAllocator quadAlloc = LodSeedGenClient.getQuadAllocator();
+        DefaultBlockColorBakery bakery = LodSeedGenClient.getColorBakery();
+        if (renderer == null || culler == null || metaTable == null || quadAlloc == null || bakery == null) {
+            return;
+        }
+
+        LodSeedGenClient.pumpBeforeIrisRender(mc);
+        int brickCount = metaTable.getUploadedCount();
+        if (brickCount <= 0) {
+            return;
+        }
+
+        var rt = mc.gameRenderer.mainRenderTarget();
+        int width = rt.width;
+        int height = rt.height;
+        ensureDepthTextures(width, height);
+
+        PipelineBundle bundle = PIPELINES.get(pipeline);
+        if (bundle == null) {
+            bundle = tryCompileBundle(pipeline);
+            PIPELINES.put(pipeline, bundle);
+        }
+        if (bundle.failed || bundle.opaque == null) {
+            return;
+        }
+
+        // 1. Run GPU frustum + strict single-LOD ring culling pass once per frame (reused by dh_water!)
+        var camPos = mc.gameRenderer.mainCamera().position();
+        Matrix4fc mv = CapturedRenderingState.INSTANCE.getGbufferModelView();
+        Matrix4f dhProj = DHCompat.getProjection();
+        Matrix4f viewProj = new Matrix4f(dhProj).mul(mv);
+
+        float[] vpArr = new float[16];
+        viewProj.get(vpArr);
+        float[] frustum = new float[24];
+        Vector4f tmpPlane = new Vector4f();
+        for (int i = 0; i < 6; i++) {
+            viewProj.frustumPlane(i, tmpPlane);
+            frustum[i * 4]     = tmpPlane.x;
+            frustum[i * 4 + 1] = tmpPlane.y;
+            frustum[i * 4 + 2] = tmpPlane.z;
+            frustum[i * 4 + 3] = tmpPlane.w;
+        }
+
+        var cfg = LodSeedGenClient.getConfig();
+        boolean debugYellow = renderer.isDebugHighlight();
+        float effectiveRFull = Math.min(cfg.rFullChunks, 32.0f);
+        float effectiveRSim = debugYellow ? 0.0f : (float) cfg.rSimChunks;
+
+        long t0 = System.nanoTime();
+        culler.dispatchCull(
+                metaTable.getSsboId(),
+                brickCount,
+                0,
+                0,
+                vpArr,
+                frustum,
+                (float) camPos.x, (float) camPos.y, (float) camPos.z,
+                effectiveRSim, effectiveRFull, cfg.lodCurveSharpness, cfg.ditherBlendChunks,
+                false
+        );
+        lastCullMs = (System.nanoTime() - t0) / 1_000_000.0;
+        lastCulledBrickCount = brickCount;
+
+        // 2. Render opaque pass into dhDepthTexOpaque (dhDepthTex1)
+        long t1 = System.nanoTime();
+        bundle.opaque.framebuffer.addDepthAttachmentBypass(sharedDepthTexOpaque);
+        drawPass(pipeline, bundle.opaque, true, width, height, brickCount, renderer, culler, metaTable, quadAlloc, bakery);
+        lastOpaqueDrawMs = (System.nanoTime() - t1) / 1_000_000.0;
+
+        // 3. Copy opaque depth -> full depth (dhDepthTex0) so water pass depth-tests cleanly against seabed!
+        GL43.glCopyImageSubData(
+                sharedDepthTexOpaque, GL11.GL_TEXTURE_2D, 0, 0, 0, 0,
+                sharedDepthTexFull, GL11.GL_TEXTURE_2D, 0, 0, 0, 0,
+                width, height, 1
+        );
+
+        renderedIntoIrisThisFrame = true;
+    }
+
+    /**
+     * Pass 2 (Translucent LOD Water): called at finalizeLevelRendering() HEAD right before compositeRenderer.renderAll().
+     */
+    public static void renderWaterIntoIris(IrisRenderingPipeline pipeline) {
+        if (!isActive() || renderSuppressedForReference || lastCulledBrickCount <= 0) {
+            return;
+        }
+        PipelineBundle bundle = PIPELINES.get(pipeline);
+        if (bundle == null || bundle.failed || bundle.water == null) {
+            return;
+        }
+        Minecraft mc = Minecraft.getInstance();
+        UnifiedLodRenderer renderer = LodSeedGenClient.getLodRenderer();
+        HiZCullingPipeline culler = LodSeedGenClient.getCullingPipeline();
+        BrickMetaTable metaTable = LodSeedGenClient.getBrickMetaTable();
+        GpuPagedQuadAllocator quadAlloc = LodSeedGenClient.getQuadAllocator();
+        DefaultBlockColorBakery bakery = LodSeedGenClient.getColorBakery();
+        if (mc == null || mc.level == null || renderer == null || culler == null || metaTable == null || quadAlloc == null || bakery == null) {
+            return;
+        }
+
+        // Skip water pass in yellow debug mode so opaque terrain shows cleanly in neon yellow
+        if (renderer.isDebugHighlight()) {
+            return;
+        }
+
+        long tW = System.nanoTime();
+        var rt = mc.gameRenderer.mainRenderTarget();
+        bundle.water.framebuffer.addDepthAttachmentBypass(sharedDepthTexFull);
+        drawPass(pipeline, bundle.water, false, rt.width, rt.height, lastCulledBrickCount,
+                renderer, culler, metaTable, quadAlloc, bakery);
+        lastWaterDrawMs = (System.nanoTime() - tW) / 1_000_000.0;
+    }
+
+    private static void drawPass(
+            IrisRenderingPipeline pipeline,
+            PassProgram pass,
+            boolean clearDepth,
+            int width,
+            int height,
+            int brickCount,
+            UnifiedLodRenderer renderer,
+            HiZCullingPipeline culler,
+            BrickMetaTable metaTable,
+            GpuPagedQuadAllocator quadAlloc,
+            DefaultBlockColorBakery bakery
+    ) {
+        int prevDrawFbo = GL11.glGetInteger(GL30.GL_DRAW_FRAMEBUFFER_BINDING);
+        int prevReadFbo = GL11.glGetInteger(GL30.GL_READ_FRAMEBUFFER_BINDING);
+        int prevProgram = GL11.glGetInteger(GL20.GL_CURRENT_PROGRAM);
+        int prevVao = GL11.glGetInteger(GL30.GL_VERTEX_ARRAY_BINDING);
+        int prevIndirectBuf = GL11.glGetInteger(GL43.GL_DRAW_INDIRECT_BUFFER_BINDING);
+        int prevDepthFunc = GL11.glGetInteger(GL11.GL_DEPTH_FUNC);
+        boolean prevDepthTest = GL11.glIsEnabled(GL11.GL_DEPTH_TEST);
+        boolean prevCull = GL11.glIsEnabled(GL11.GL_CULL_FACE);
+        boolean prevBlend = GL11.glIsEnabled(GL11.GL_BLEND);
+        boolean prevDepthMask = GL11.glGetBoolean(GL11.GL_DEPTH_WRITEMASK);
+        int prevClipOrigin = GL11.glGetInteger(GL45.GL_CLIP_ORIGIN);
+        int prevClipDepth = GL11.glGetInteger(GL45.GL_CLIP_DEPTH_MODE);
+        float prevDepthClear = GL11.glGetFloat(GL11.GL_DEPTH_CLEAR_VALUE);
+        boolean reverseZ = prevDepthClear < 0.5f;
+        int[] prevVp = new int[4];
+        GL11.glGetIntegerv(GL11.GL_VIEWPORT, prevVp);
+
+        try {
+            Minecraft mc = Minecraft.getInstance();
+            var camPos = mc.gameRenderer.mainCamera().position();
+            Matrix4fc mv = CapturedRenderingState.INSTANCE.getGbufferModelView();
+            Matrix4f dhProj = DHCompat.getProjection();
+            Matrix4f dhProjInv = new Matrix4f(dhProj).invert();
+            Matrix4f mvInv = new Matrix4f(mv).invert();
+            Matrix3f normalMat = new Matrix3f(mv).invert().transpose();
+
+            pass.framebuffer.bind();
+            GL11.glViewport(0, 0, width, height);
+            GL45.glClipControl(GL45.GL_LOWER_LEFT, GL45.GL_NEGATIVE_ONE_TO_ONE);
+            if (clearDepth) {
+                GL11.glClearDepth(1.0);
+                GL11.glDepthMask(true);
+                GL11.glClear(GL11.GL_DEPTH_BUFFER_BIT);
+            } else {
+                GL11.glDepthMask(true);
+            }
+
+            GL11.glEnable(GL11.GL_DEPTH_TEST);
+            GL11.glDepthFunc(GL11.GL_LEQUAL);
+            GL11.glEnable(GL11.GL_CULL_FACE);
+            GL20.glUseProgram(pass.programId);
+            BlendModeOverride.restore();
+
+            // Set blend state AFTER BlendModeOverride.restore() so Iris never clobbers it!
+            // For dh_water: blend color attachment 0 (colortex0), but NEVER blend attachment 1 (packed colortex1 gbuffer_data)!
+            if (clearDepth) {
+                GL11.glDisable(GL11.GL_BLEND);
+            } else {
+                GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
+                GL30.glEnablei(GL11.GL_BLEND, 0);
+                GL30.glDisablei(GL11.GL_BLEND, 1);
+            }
+
+            pass.samplers.update();
+            pass.images.update();
+            pass.uniforms.update();
+            pipeline.getCustomUniforms().push(pass);
+
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                FloatBuffer m4 = stack.mallocFloat(16);
+                FloatBuffer m3 = stack.mallocFloat(9);
+                if (pass.locModelOffset >= 0) GL20.glUniform3f(pass.locModelOffset, 0.0f, 0.0f, 0.0f);
+                if (pass.locModelView >= 0) { mv.get(m4); GL20.glUniformMatrix4fv(pass.locModelView, false, m4); }
+                if (pass.locModelViewInv >= 0) { mvInv.get(m4); GL20.glUniformMatrix4fv(pass.locModelViewInv, false, m4); }
+                if (pass.locProjection >= 0) { dhProj.get(m4); GL20.glUniformMatrix4fv(pass.locProjection, false, m4); }
+                if (pass.locProjectionInv >= 0) { dhProjInv.get(m4); GL20.glUniformMatrix4fv(pass.locProjectionInv, false, m4); }
+                if (pass.locNormalMatrix >= 0) { normalMat.get(m3); GL20.glUniformMatrix3fv(pass.locNormalMatrix, false, m3); }
+            }
+
+            if (pass.locCameraPos >= 0) {
+                GL20.glUniform3f(pass.locCameraPos, (float) camPos.x, (float) camPos.y, (float) camPos.z);
+            }
+            if (pass.locDebugHighlight >= 0) {
+                GL20.glUniform1i(pass.locDebugHighlight, renderer.isDebugHighlight() ? 1 : 0);
+            }
+            if (pass.locReverseZ >= 0) {
+                GL20.glUniform1i(pass.locReverseZ, reverseZ ? 1 : 0);
+            }
+            if (pass.locViewportSize >= 0) {
+                GL20.glUniform2f(pass.locViewportSize, (float) width, (float) height);
+            }
+
+            GL46.glBindBufferBase(GL46.GL_SHADER_STORAGE_BUFFER, 0, metaTable.getSsboId());
+            GL46.glBindBufferBase(GL46.GL_SHADER_STORAGE_BUFFER, 1, quadAlloc.getQuadPoolSsboId());
+            GL46.glBindBufferBase(GL46.GL_SHADER_STORAGE_BUFFER, 2, quadAlloc.getPageTableSsboId());
+            GL46.glBindBufferBase(GL46.GL_SHADER_STORAGE_BUFFER, 3, bakery.getMaterialPaletteSsboId());
+            GL46.glBindBufferBase(GL46.GL_SHADER_STORAGE_BUFFER, 4, bakery.getMaterialUvSsboId());
+
+            int atlasId = bakery.getBlockAtlasGlId();
+            if (atlasId != 0 && pass.locBlockAtlas >= 0) {
+                GL33.glBindSampler(ATLAS_TEXTURE_UNIT, 0);
+                GL46.glBindTextureUnit(ATLAS_TEXTURE_UNIT, atlasId);
+                GL20.glUniform1i(pass.locBlockAtlas, ATLAS_TEXTURE_UNIT);
+            }
+
+            GL30.glBindVertexArray(renderer.getEmptyVaoId());
+            GL46.glBindBuffer(GL46.GL_DRAW_INDIRECT_BUFFER, culler.getIndirectPathBSsbo());
+            GL46.glMultiDrawElementsIndirect(GL11.GL_TRIANGLES, GL11.GL_UNSIGNED_INT, 0L, brickCount, 20);
+        } finally {
+            GL45.glClipControl(prevClipOrigin, prevClipDepth);
+            GL11.glClearDepth(prevDepthClear);
+            GL46.glBindBuffer(GL46.GL_DRAW_INDIRECT_BUFFER, prevIndirectBuf);
+            GL30.glBindVertexArray(prevVao);
+            GL20.glUseProgram(prevProgram);
+            GL30.glBindFramebuffer(GL30.GL_DRAW_FRAMEBUFFER, prevDrawFbo);
+            GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, prevReadFbo);
+            GL11.glViewport(prevVp[0], prevVp[1], prevVp[2], prevVp[3]);
+            GL11.glDepthFunc(prevDepthFunc);
+            GL11.glDepthMask(prevDepthMask);
+            if (prevDepthTest) GL11.glEnable(GL11.GL_DEPTH_TEST); else GL11.glDisable(GL11.GL_DEPTH_TEST);
+            if (prevCull) GL11.glEnable(GL11.GL_CULL_FACE); else GL11.glDisable(GL11.GL_CULL_FACE);
+            if (prevBlend) GL11.glEnable(GL11.GL_BLEND); else GL11.glDisable(GL11.GL_BLEND);
+        }
+    }
+
+    private static PipelineBundle tryCompileBundle(IrisRenderingPipeline pipeline) {
+        PipelineBundle bundle = new PipelineBundle();
+        var optOpaque = pipeline.getDHTerrainShader();
+        if (optOpaque.isEmpty()) {
+            LodSeedGenClient.LOGGER.info("Active Iris shaderpack has no dh_terrain program; using standalone LOD renderer.");
+            bundle.failed = true;
+            return bundle;
+        }
+        try {
+            bundle.opaque = compilePass(pipeline, optOpaque.get(), false);
+            var optWater = pipeline.getDHWaterShader();
+            if (optWater.isPresent()) {
+                try {
+                    bundle.water = compilePass(pipeline, optWater.get(), true);
+                    LodSeedGenClient.LOGGER.info("Compiled native Iris dh_water translucent pass -> animated Photon ocean water active!");
+                } catch (Throwable wt) {
+                    LodSeedGenClient.LOGGER.warn("Optional Iris dh_water pass failed to compile; continuing with opaque water: {}", wt.getMessage());
+                }
+            }
+            return bundle;
+        } catch (Throwable t) {
+            LodSeedGenClient.LOGGER.error("Failed to compile native Iris DH terrain program; falling back to standalone LOD renderer", t);
+            bundle.destroy();
+            bundle.failed = true;
+            return bundle;
+        }
+    }
+
+    private static PassProgram compilePass(IrisRenderingPipeline pipeline, ProgramSource source, boolean isWaterPass) {
+        String rawVert = source.getVertexSource().orElseThrow();
+        String rawFrag = source.getFragmentSource().orElseThrow();
+        String adaptedFrag = adaptPackFragmentCoverage(rawFrag);
+
+        Map<PatchShaderType, String> patched = TransformPatcher.patchDHTerrain(
+                source.getName(),
+                rawVert,
+                source.getTessControlSource().orElse(null),
+                source.getTessEvalSource().orElse(null),
+                source.getGeometrySource().orElse(null),
+                adaptedFrag,
+                pipeline.getTextureMap()
+        );
+
+        String vertSrc = injectLodVertexPuller(patched.get(PatchShaderType.VERTEX));
+        String fragSrc = injectLodFragmentHooks(patched.get(PatchShaderType.FRAGMENT), isWaterPass);
+
+        int programId = GL43.glCreateProgram();
+        String tag = isWaterPass ? "lodseedgen_dh_water" : "lodseedgen_dh_terrain";
+        GlShader vsh = new GlShader(ShaderType.VERTEX, tag + ".vsh", vertSrc);
+        GlShader fsh = new GlShader(ShaderType.FRAGMENT, tag + ".fsh", fragSrc);
+        GL43.glAttachShader(programId, vsh.getHandle());
+        GL43.glAttachShader(programId, fsh.getHandle());
+        GL32.glLinkProgram(programId);
+        int linked = GL32.glGetProgrami(programId, GL20.GL_LINK_STATUS);
+        String log = GL32.glGetProgramInfoLog(programId);
+        vsh.destroy();
+        fsh.destroy();
+        if (linked != GL11.GL_TRUE) {
+            GL20.glDeleteProgram(programId);
+            throw new RuntimeException("Failed to link " + tag + ": " + log);
+        }
+
+        GL20.glUseProgram(programId);
+        var uniformBuilder = ProgramUniforms.builder(tag, programId);
+        var samplerBuilder = ProgramSamplers.builder(programId, IrisSamplers.WORLD_RESERVED_TEXTURE_UNITS);
+        var imageBuilder = ProgramImages.builder(programId);
+
+        CommonUniforms.addDynamicUniforms(uniformBuilder, FogMode.PER_VERTEX);
+        pipeline.getCustomUniforms().assignTo(uniformBuilder);
+        BuiltinReplacementUniforms.addBuiltinReplacementUniforms(uniformBuilder);
+        pipeline.addGbufferOrShadowSamplers(
+                samplerBuilder,
+                imageBuilder,
+                isWaterPass ? pipeline::getFlippedAfterTranslucent : pipeline::getFlippedAfterPrepare,
+                false, false, true, false
+        );
+
+        GlFramebuffer fb = pipeline.createDHFramebuffer(source, isWaterPass);
+        fb.addDepthAttachmentBypass(isWaterPass ? sharedDepthTexFull : sharedDepthTexOpaque);
+
+        PassProgram pass = new PassProgram(
+                programId,
+                fb,
+                uniformBuilder.buildUniforms(),
+                samplerBuilder.build(),
+                imageBuilder.build()
+        );
+        pipeline.getCustomUniforms().mapholderToPass(uniformBuilder, pass);
+        GL20.glUseProgram(0);
+        return pass;
+    }
+
+    private static String adaptPackFragmentCoverage(String fragment) {
+        if (fragment.contains("dh_fade_start_distance") && fragment.contains("dh_fade_end_distance")) {
+            fragment = fragment.replaceFirst(
+                    "smoothstep\\s*\\(\\s*dh_fade_start_distance\\s*,\\s*dh_fade_end_distance\\s*,\\s*view_distance\\s*\\)",
+                    "1.0"
+            );
+        }
+        return fragment;
+    }
+
+    private static String upgradeGlslVersion(String src) {
+        return src.replaceFirst("#version\\s+\\d+(\\s+\\w+)?", "#version 460 core");
+    }
+
+    private static String injectLodVertexPuller(String vert) {
+        vert = upgradeGlslVersion(vert);
+        String declarations = """
+                struct LodBrickGpuMeta {
+                    ivec4 originAndLod;
+                    uvec4 pageAndCounts;
+                    uvec4 provenanceAndTime;
+                };
+                layout(std430, binding = 0) readonly buffer LodBrickMetaBuffer { LodBrickGpuMeta lodBricks[]; };
+                layout(std430, binding = 1) readonly buffer LodQuadPool { uvec2 lodQuads[]; };
+                layout(std430, binding = 2) readonly buffer LodPageTable { uint lodPageMap[]; };
+                layout(std430, binding = 3) readonly buffer LodMaterialTable { uvec2 lodMaterials[]; };
+                uniform vec3 uLodCameraPos;
+                uniform int uLodDebugHighlight;
+                out vec3 vLodWorldPos;
+                flat out uint vLodFace;
+                flat out uint vLodMatId;
+                flat out uint vLodTintFlags;
+                out vec3 vLodTintColor;
+
+                vec3 lodExpandCorner(uint face, uvec3 pos, uvec2 sz, uint corner) {
+                    float cu = float((corner == 1u || corner == 2u) ? 1u : 0u);
+                    float cv = float((corner == 2u || corner == 3u) ? 1u : 0u);
+                    float w = float(sz.x);
+                    float h = float(sz.y);
+                    vec3 p = vec3(pos);
+                    if (face == 0u) return p + vec3(cu * w, 0.0, cv * h);
+                    if (face == 1u) return p + vec3(cu * w, 1.0, (1.0 - cv) * h);
+                    if (face == 2u) return p + vec3((1.0 - cu) * w, cv * h, 0.0);
+                    if (face == 3u) return p + vec3(cu * w, cv * h, 1.0);
+                    if (face == 4u) return p + vec3(0.0, cv * h, cu * w);
+                    return p + vec3(1.0, cv * h, (1.0 - cu) * w);
+                }
+
+                const vec3 LOD_FACE_NORMALS[6] = vec3[6](
+                    vec3( 0.0, -1.0,  0.0),
+                    vec3( 0.0,  1.0,  0.0),
+                    vec3( 0.0,  0.0, -1.0),
+                    vec3( 0.0,  0.0,  1.0),
+                    vec3(-1.0,  0.0,  0.0),
+                    vec3( 1.0,  0.0,  0.0)
+                );
+
+                int lodMapDhMaterial(uint matId) {
+                    if (matId == 2u || matId == 20u) return 13; // DH_BLOCK_GRASS
+                    if (matId == 16u || matId == 17u || matId == 18u) return 1; // DH_BLOCK_LEAVES
+                    if (matId == 5u) return 9; // DH_BLOCK_SAND
+                    if (matId == 3u) return 8; // DH_BLOCK_SNOW
+                    if (matId == 4u || matId == 14u) return 12; // DH_BLOCK_WATER
+                    if (matId == 7u) return 6; // DH_BLOCK_LAVA
+                    if (matId == 15u) return 15; // DH_BLOCK_ILLUMINATED
+                    if (matId == 9u) return 7; // DH_BLOCK_DEEPSLATE
+                    if (matId == 10u) return 5; // DH_BLOCK_DIRT
+                    if (matId == 6u) return 11; // DH_BLOCK_NETHER_STONE
+                    if (matId == 19u) return 10; // DH_BLOCK_TERRACOTTA
+                    return 2; // DH_BLOCK_STONE
+                }
+                """;
+
+        String vertInitReplacement = """
+                void _vert_init() {
+                    uint brickIdx = uint(gl_BaseInstance);
+                    LodBrickGpuMeta b = lodBricks[brickIdx];
+                    uint quadLocal = uint(gl_VertexID) >> 2u;
+                    uint corner = uint(gl_VertexID) & 3u;
+
+                    uint pageOffset = quadLocal >> 8u;
+                    uint quadInPage = quadLocal & 255u;
+                    uint physPage = lodPageMap[b.pageAndCounts.x + pageOffset];
+                    uvec2 q = lodQuads[(physPage << 8u) + quadInPage];
+                    uint lo = q.x;
+                    uint hi = q.y;
+
+                    uint face = lo & 7u;
+                    uvec2 sz = uvec2(((lo >> 3u) & 31u) + 1u, ((lo >> 8u) & 31u) + 1u);
+                    uvec3 lpos = uvec3((lo >> 13u) & 31u, (lo >> 18u) & 31u, (lo >> 23u) & 31u);
+                    uint matId = ((lo >> 28u) & 15u) | ((hi & 4095u) << 4u);
+                    uint light = (hi >> 21u) & 255u;
+
+                    float scale = float(1 << b.originAndLod.w);
+                    vec3 localPos = lodExpandCorner(face, lpos, sz, corner) * scale;
+                    vec3 worldPos = vec3(b.originAndLod.xyz) + localPos;
+
+                    uvec2 m = lodMaterials[min(matId, 1023u)];
+                    vec4 albedo = vec4(
+                        float(m.x & 0xFFu),
+                        float((m.x >> 8u) & 0xFFu),
+                        float((m.x >> 16u) & 0xFFu),
+                        float((m.x >> 24u) & 0xFFu)
+                    ) * (1.0 / 255.0);
+                    uint tintFlags = (m.y >> 8u) & 0xFFu;
+
+                    _vert_position = worldPos - uLodCameraPos;
+                    _vert_normal = LOD_FACE_NORMALS[min(face, 5u)];
+                    dhMaterialId = lodMapDhMaterial(matId);
+                    _vert_tex_light_coord = vec2(0.5 / 16.0, 15.5 / 16.0);
+                    _vert_color = (uLodDebugHighlight != 0) ? vec4(1.0, 0.96, 0.0, 1.0) : vec4(albedo.rgb, (matId == 4u) ? 0.85 : 1.0);
+                    iris_vBlockPos = worldPos;
+                    iris_TexId = uvec2(matId, face);
+
+                    vLodWorldPos = worldPos;
+                    vLodFace = face;
+                    vLodMatId = matId;
+                    vLodTintFlags = tintFlags;
+                    vLodTintColor = albedo.rgb;
+                }
+                """;
+
+        return replaceFunctionBody(vert, "void\\s+_vert_init", declarations + "\n" + vertInitReplacement);
+    }
+
+    private static String injectLodFragmentHooks(String frag, boolean isWaterPass) {
+        frag = upgradeGlslVersion(frag);
+
+        StringBuilder header = new StringBuilder();
+        header.append("""
+                in vec3 vLodWorldPos;
+                flat in uint vLodFace;
+                flat in uint vLodMatId;
+                flat in uint vLodTintFlags;
+                in vec3 vLodTintColor;
+                layout(std430, binding = 4) readonly buffer LodMatUvTable { vec4 lodMatUvs[]; };
+                uniform sampler2D uLodBlockAtlas;
+                uniform int uLodDebugHighlight;
+                uniform int uLodReverseZ;
+                uniform vec2 uLodViewportSize;
+                """);
+        if (!Pattern.compile("\\buniform\\s+sampler2D\\s+depthtex0\\b").matcher(frag).find()) {
+            header.append("uniform sampler2D depthtex0;\n");
+        }
+
+        frag = frag.replaceFirst("void\\s+main\\s*\\(", Matcher.quoteReplacement(header.toString()) + "void main(");
+
+        // Pass separation:
+        // - dh_terrain (opaque): discards water (matId == 4) so the REAL seabed renders into colortex1 + dhDepthTex1!
+        // - dh_water (translucent): keeps ONLY water (matId == 4) so Photon renders animated reflective ocean water!
+        String matFilter = isWaterPass
+                ? "if (vLodMatId != 4u) { discard; }\n"
+                : "if (vLodMatId == 4u && uLodDebugHighlight == 0) { discard; }\n";
+
+        String mainPrefix = """
+                void main() {
+                    """ + matFilter + """
+                    {
+                        vec2 lodUv = gl_FragCoord.xy / max(uLodViewportSize, vec2(1.0));
+                        ivec2 dSize = textureSize(depthtex0, 0);
+                        ivec2 dCoord = clamp(ivec2(lodUv * vec2(dSize)), ivec2(0), dSize - ivec2(1));
+                        float mcD = texelFetch(depthtex0, dCoord, 0).r;
+                        bool isSky = (uLodReverseZ != 0) ? (mcD <= 0.0001 || mcD >= 0.9999) : (mcD >= 0.9999);
+                        if (!isSky) {
+                            discard;
+                        }
+                    }
+                """;
+        frag = frag.replaceFirst("void\\s+main\\s*\\(\\s*\\)\\s*\\{", Matcher.quoteReplacement(mainPrefix));
+
+        if (!isWaterPass) {
+            Pattern gbuf0Pattern = Pattern.compile("gbuffer_data_0\\.x\\s*=\\s*pack_unorm_2x8\\(\\s*adjusted_color\\.rg\\s*\\)");
+            Matcher gbuf0Matcher = gbuf0Pattern.matcher(frag);
+            if (gbuf0Matcher.find()) {
+                String atlasOverride = """
+                        if (uLodDebugHighlight != 0) {
+                            adjusted_color = vec3(1.0, 0.96, 0.0);
+                        } else {
+                            vec4 uvRect = lodMatUvs[min(vLodMatId, 1023u)];
+                            vec3 texRgb = vec3(0.62);
+                            if (uvRect.z > 0.00001 && uvRect.w > 0.00001) {
+                                vec2 tileUv = (vLodFace <= 1u) ? fract(vLodWorldPos.xz)
+                                            : ((vLodFace <= 3u) ? fract(vLodWorldPos.xy) : fract(vLodWorldPos.zy));
+                                vec2 atlasUv = uvRect.xy + (0.04 + 0.92 * tileUv) * uvRect.zw;
+                                texRgb = textureLod(uLodBlockAtlas, atlasUv, 0.0).rgb;
+                            }
+                            if (vLodMatId == 2u) {
+                                adjusted_color = clamp(texRgb * vec3(0.55, 0.80, 0.34), 0.0, 1.0);
+                            } else if (vLodMatId == 20u) {
+                                adjusted_color = clamp(texRgb * vec3(0.45, 0.62, 0.32), 0.0, 1.0);
+                            } else if (vLodMatId == 5u) {
+                                adjusted_color = clamp(texRgb * vec3(0.72, 0.70, 0.66), 0.0, 1.0);
+                            } else if (vLodMatId == 3u) {
+                                adjusted_color = vec3(0.86, 0.89, 0.92);
+                            } else if (vLodMatId == 16u || vLodMatId == 17u || vLodMatId == 18u) {
+                                adjusted_color = clamp(texRgb * vLodTintColor * 1.45, 0.0, 1.0);
+                            } else {
+                                adjusted_color = clamp(texRgb * 0.85, 0.0, 1.0);
+                            }
+                        }
+                        gbuffer_data_0.x = pack_unorm_2x8(adjusted_color.rg)""";
+                frag = gbuf0Matcher.replaceFirst(Matcher.quoteReplacement(atlasOverride));
+                frag = frag.replace("gbuffer_data_0.w = pack_unorm_2x8(light_levels);",
+                        "gbuffer_data_0.w = pack_unorm_2x8(vec2(0.0, 1.0));");
+            }
+        } else {
+            frag = frag.replace("gbuffer_data.w = pack_unorm_2x8(dither_8bit(light_levels, 0.5));",
+                    "gbuffer_data.w = pack_unorm_2x8(vec2(0.0, 1.0));");
+        }
+
+        return frag;
+    }
+
+    private static String replaceFunctionBody(String src, String signatureRegex, String replacement) {
+        Matcher m = Pattern.compile(signatureRegex + "\\s*\\(\\s*\\)\\s*\\{").matcher(src);
+        if (!m.find()) {
+            throw new IllegalStateException("Could not find function matching: " + signatureRegex);
+        }
+        int end = m.end();
+        int depth = 1;
+        while (depth > 0 && end < src.length()) {
+            char c = src.charAt(end++);
+            if (c == '{') depth++;
+            else if (c == '}') depth--;
+        }
+        return src.substring(0, m.start()) + replacement + src.substring(end);
+    }
+}
