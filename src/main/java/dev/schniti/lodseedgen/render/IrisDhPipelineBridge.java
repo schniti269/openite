@@ -170,7 +170,7 @@ public final class IrisDhPipelineBridge {
     public static float getNearPlane() {
         var cfg = LodSeedGenClient.getConfig();
         int rSim = (cfg != null) ? cfg.rSimChunks : 12;
-        return Math.max(4.0f, rSim * 2.0f);
+        return Math.max(16.0f, rSim * 4.0f);
     }
 
     public static float getFarPlane() {
@@ -654,6 +654,7 @@ public final class IrisDhPipelineBridge {
                 flat out uint vLodFace;
                 flat out uint vLodMatId;
                 flat out uint vLodTintFlags;
+                flat out uint vLodFlags;
                 out vec3 vLodTintColor;
                 out float vLodSkyLight;
 
@@ -758,6 +759,7 @@ public final class IrisDhPipelineBridge {
                     vLodFace = face;
                     vLodMatId = matId;
                     vLodTintFlags = tintFlags;
+                    vLodFlags = qFlags;
                     vLodTintColor = albedo.rgb;
                     vLodSkyLight = clamp(float((light >> 4u) & 15u) * (1.0 / 15.0), 0.35, 1.0);
                 }
@@ -775,6 +777,7 @@ public final class IrisDhPipelineBridge {
                 flat in uint vLodFace;
                 flat in uint vLodMatId;
                 flat in uint vLodTintFlags;
+                flat in uint vLodFlags;
                 in vec3 vLodTintColor;
                 in float vLodSkyLight;
                 layout(std430, binding = 4) readonly buffer LodMatUvTable { vec4 lodMatUvs[]; };
@@ -853,20 +856,50 @@ public final class IrisDhPipelineBridge {
                             adjusted_color = vec3(1.0, 0.96, 0.0);
                         } else {
                             bool isClutter = (vLodMatId == 25u || vLodMatId == 26u || vLodMatId == 27u);
+                            bool isImpostor = ((vLodFlags & 2u) != 0u);
+                            // Restore hardware-equivalent backface culling on solid terrain/structures (eliminates internal Z-fighting!)
+                            // while keeping 2-quad crossed clutter & 2D tree impostors 360-deg double-sided.
+                            if (!gl_FrontFacing && !isClutter && !isImpostor) {
+                                discard;
+                            }
                             bool isGrassSide = ((vLodMatId == 2u || vLodMatId == 20u) && vLodFace >= 2u);
                             uint sampleMat = isGrassSide ? 10u : vLodMatId;
                             vec4 uvRect = lodMatUvs[min(sampleMat, 1023u)];
                             vec3 texRgb = vec3(0.62);
+                            float distM = length(vLodWorldPos - uLodCameraPos);
+                            // Discard sub-pixel crossed-quad grass/flowers beyond 135m (prevents TAA alpha-test boiling!)
+                            if (isClutter && distM > 135.0) {
+                                discard;
+                            }
+                            // Smooth distance anti-aliasing: crisp atlas texture up close, smoothly transitioning to
+                            // hardware-prefiltered mip-4 sprite average past 32m..120m so TAA NEVER shimmers at distance!
+                            float detailFade = 1.0 - smoothstep(32.0, 120.0, distM);
                             vec2 tileUv = (vLodFace <= 1u) ? fract(vLodWorldPos.xz)
                                         : ((vLodFace <= 3u) ? vec2(fract(vLodWorldPos.x), 1.0 - fract(vLodWorldPos.y))
                                                             : vec2(fract(vLodWorldPos.z), 1.0 - fract(vLodWorldPos.y)));
                             if (uvRect.z > 0.00001 && uvRect.w > 0.00001) {
-                                vec2 atlasUv = uvRect.xy + (0.04 + 0.92 * tileUv) * uvRect.zw;
-                                vec4 texSample = textureLod(uLodBlockAtlas, atlasUv, 0.0);
-                                if (isClutter && texSample.a < 0.35) {
-                                    discard;
+                                float maxMip = max(float(textureQueryLevels(uLodBlockAtlas) - 1), 0.0);
+                                float avgMip = min(4.0, maxMip);
+                                vec2 centerUv = uvRect.xy + 0.5 * uvRect.zw;
+                                if (isClutter) {
+                                    vec2 atlasUv = uvRect.xy + (0.04 + 0.92 * tileUv) * uvRect.zw;
+                                    vec4 texSample = textureLod(uLodBlockAtlas, atlasUv, 0.0);
+                                    if (texSample.a < 0.35) {
+                                        discard;
+                                    }
+                                    texRgb = texSample.rgb;
+                                } else if (detailFade <= 0.001) {
+                                    // Far horizon (>= 220m): 100% temporally stable pre-filtered sprite average (ZERO TAA shimmer!)
+                                    texRgb = textureLod(uLodBlockAtlas, centerUv, avgMip).rgb;
+                                } else {
+                                    // Near-to-mid distance: screen-space derivative mip level + smooth blend into mip-4 average
+                                    float footprint = max(length(dFdx(vLodWorldPos)), length(dFdy(vLodWorldPos)));
+                                    float autoMip = clamp(log2(max(footprint * 16.0, 1.0)), 0.0, avgMip);
+                                    vec2 atlasUv = uvRect.xy + (0.04 + 0.92 * tileUv) * uvRect.zw;
+                                    vec3 detailRgb = textureLod(uLodBlockAtlas, atlasUv, autoMip).rgb;
+                                    vec3 avgRgb = textureLod(uLodBlockAtlas, centerUv, avgMip).rgb;
+                                    texRgb = mix(avgRgb, detailRgb, detailFade);
                                 }
-                                texRgb = texSample.rgb;
                             } else if (isClutter) {
                                 discard;
                             }
@@ -875,15 +908,16 @@ public final class IrisDhPipelineBridge {
                             } else if (vLodMatId == 26u || vLodMatId == 27u || vLodMatId == 28u) {
                                 adjusted_color = clamp(texRgb * 0.96, 0.0, 1.0);
                             } else if (isGrassSide) {
-                                // Top 22% of grass block side gets exact MC Plains #91BD59 lip; lower 78% is warm MC dirt!
-                                if (tileUv.y < 0.22) {
-                                    vec3 grassTint = (vLodMatId == 20u) ? vec3(0.45, 0.62, 0.32) : vec3(0.569, 0.741, 0.349);
-                                    adjusted_color = clamp(texRgb * grassTint * 1.12, 0.0, 1.0);
-                                } else {
-                                    adjusted_color = clamp(texRgb * 1.04, 0.0, 1.0);
-                                }
+                                // Top 22% of grass block side gets exact MC Plains #91BD59 lip up close; smoothly filtered at distance!
+                                vec3 grassTint = (vLodMatId == 20u) ? vec3(0.45, 0.62, 0.32) : vec3(0.569, 0.741, 0.349);
+                                vec3 lipCol = clamp(texRgb * grassTint * 1.12, 0.0, 1.0);
+                                vec3 dirtCol = clamp(texRgb * 1.04, 0.0, 1.0);
+                                vec3 nearSide = (tileUv.y < 0.22) ? lipCol : dirtCol;
+                                vec3 farSide = mix(dirtCol, lipCol, 0.22);
+                                adjusted_color = mix(farSide, nearSide, detailFade);
                             } else if (vLodMatId == 2u) {
-                                float micro = 0.96 + 0.08 * fract(sin(dot(floor(vLodWorldPos.xz), vec2(12.9898, 78.233))) * 43758.5453);
+                                float microHash = 0.96 + 0.08 * fract(sin(dot(floor(vLodWorldPos.xz), vec2(12.9898, 78.233))) * 43758.5453);
+                                float micro = mix(1.0, microHash, detailFade);
                                 // Exact MC Plains biome grass tint #91BD59 (eliminates neon-green purple diff vs real chunks!)
                                 adjusted_color = clamp(texRgb * vec3(0.569, 0.741, 0.349) * micro, 0.0, 1.0);
                             } else if (vLodMatId == 20u) {

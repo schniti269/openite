@@ -173,7 +173,9 @@ public final class LodSeedGenClient implements ClientModInitializer {
                 config.rSimChunks = Math.max(2, Math.min(64, client.options.renderDistance().get()));
                 octreeManager.updateAroundCamera(client.player.getX(), client.player.getY(), client.player.getZ());
                 detectDimensionChange(client.level);
-                if (Boolean.getBoolean("lodseedgen.semantic")) {
+                if (Boolean.getBoolean("lodseedgen.flicker")) {
+                    tickTemporalFlickerBenchmark(client);
+                } else if (Boolean.getBoolean("lodseedgen.semantic")) {
                     tickSemanticBenchmark(client);
                 } else if (Boolean.getBoolean("lodseedgen.clinical")) {
                     tickClinicalBenchmark(client);
@@ -606,6 +608,104 @@ public final class LodSeedGenClient implements ClientModInitializer {
      * - Stage 3: RD=3, pure LOD 2 (4x4 real-worldgen) -> bench_3_lod2.png + PSNR/MAE
      * - Stage 4: RD=3, full LOD curve (Yellow) + 500m aerial horizon (Normal + Yellow).
      */
+    private static int flkTick = 0;
+    private static int flkSceneIdx = 0;
+    private static int flkFrameIdx = 0;
+    private static int flkStageStart = 0;
+    private static boolean flkEnvLocked = false;
+    private static boolean flkEvalStarted = false;
+
+    /**
+     * Temporal Stability & Flicker Visualizer (-PflickerBench=true):
+     * Locks camera 100% STILL, waits for LOD generation + TAA to settle, captures 8 consecutive frames
+     * spaced 4 ticks apart, and generates color-coded flicker heatmaps & exact shimmer metrics.
+     */
+    private static void tickTemporalFlickerBenchmark(Minecraft client) {
+        flkTick++;
+        var p = client.player;
+        if (p == null) return;
+        p.setNoGravity(true);
+        p.setDeltaMovement(0.0, 0.0, 0.0);
+        showHud = false;
+
+        if (!flkEnvLocked && flkTick >= 20 && client.getSingleplayerServer() != null) {
+            flkEnvLocked = true;
+            var srv = client.getSingleplayerServer();
+            srv.execute(() -> {
+                var src = srv.createCommandSourceStack().withSuppressedOutput();
+                srv.getCommands().performPrefixedCommand(src, "gamerule doDaylightCycle false");
+                srv.getCommands().performPrefixedCommand(src, "time set 4000");
+                srv.getCommands().performPrefixedCommand(src, "weather clear 100000");
+            });
+        }
+
+        var scenes = dev.schniti.lodseedgen.bench.TemporalFlickerHarness.SCENES;
+        if (flkSceneIdx >= scenes.length) {
+            if (!flkEvalStarted && pendingScreenshotName == null) {
+                flkEvalStarted = true;
+                showHud = true;
+                client.options.fov().set(70);
+                java.nio.file.Path outDir = java.nio.file.Path.of("flicker");
+                for (var sc : scenes) {
+                    java.util.List<java.io.File> files = new java.util.ArrayList<>();
+                    for (int f = 0; f < dev.schniti.lodseedgen.bench.TemporalFlickerHarness.FRAMES_PER_SCENE; f++) {
+                        files.add(new java.io.File("flk_" + sc.name() + "_f" + f + ".png"));
+                    }
+                    dev.schniti.lodseedgen.bench.TemporalFlickerHarness.evaluateAndSave(sc.name(), files, outDir);
+                }
+                LOGGER.info("[TemporalFlicker] FLICKER_BENCHMARK_COMPLETE");
+            }
+            return;
+        }
+
+        var sc = scenes[flkSceneIdx];
+        p.setPos(sc.camX(), sc.camY(), sc.camZ());
+        p.setYRot(sc.yaw());
+        p.setXRot(sc.pitch());
+        p.yRotO = sc.yaw();
+        p.xRotO = sc.pitch();
+        p.setYHeadRot(sc.yaw());
+
+        if (flkStageStart == 0) {
+            flkStageStart = flkTick;
+            flkFrameIdx = 0;
+            config.enabled = true;
+            config.rMaxChunks = 65536;
+            dev.schniti.lodseedgen.render.IrisDhPipelineBridge.clearClinicalClipBox();
+            dev.schniti.lodseedgen.render.IrisDhPipelineBridge.setRenderSuppressedForReference(false);
+            if (octreeManager != null) octreeManager.setForceLod(-1);
+            if (hiZCullingPipeline != null) hiZCullingPipeline.setForceLod(-1);
+            if (client.options.renderDistance().get() != sc.renderDistChunks()) {
+                client.options.renderDistance().set(sc.renderDistChunks());
+            }
+            client.options.fov().set((int) sc.fov());
+            return;
+        }
+
+        int elapsed = flkTick - flkStageStart;
+        int pending = (octreeManager != null) ? octreeManager.getPendingCount() : 0;
+        // Wait until all LOD bricks finish generating AND Photon TAA settles (~50 ticks) before sampling
+        if (flkFrameIdx == 0 && (elapsed < 55 || (pending > 0 && elapsed < 160))) {
+            return;
+        }
+        if (pendingScreenshotName != null) {
+            return;
+        }
+        // Space captures 4 ticks apart so any frame-to-frame shimmer, TAA jitter, or Z-fighting is caught!
+        if ((elapsed % 4) != 0) {
+            return;
+        }
+        String fname = "flk_" + sc.name() + "_f" + flkFrameIdx + ".png";
+        pendingScreenshotName = fname;
+        flkFrameIdx++;
+        if (flkFrameIdx >= dev.schniti.lodseedgen.bench.TemporalFlickerHarness.FRAMES_PER_SCENE) {
+            LOGGER.info("[TemporalFlicker] Captured {} frames for scene {} (fps={})",
+                    flkFrameIdx, sc.name(), client.getFps());
+            flkSceneIdx++;
+            flkStageStart = 0;
+        }
+    }
+
     private static int semTick = 0;
     private static int semPatchIdx = 0; // 0..2 (ForestVillage, CoastBay, MountainSnow)
     private static int semModeIdx = 0;  // 0=close, 1=dist

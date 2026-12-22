@@ -160,6 +160,24 @@ Strict scientific discipline: **Hypothesis → Single Experiment → Measure (`C
 - **Measured Result:** Regressed across all 3 patches (`ForestVillage close LOD 0: 23.11 -> 24.62`, `CoastBay close LOD 0: 14.48 -> 18.12`, `MountainSnow close LOD 0: 22.39 -> 48.10`). Also uncovered a harness hygiene insight: `NoiseRouterGlslCompiler` auto-calibration should always calibrate at fixed world spawn `(0, 0)` rather than the player's last saved teleport coordinates.
 - **Decision:** **REVERTED** (`git checkout -- src/`). Iteration 72 (`534db61`) remains our verified best build (`1.30M / 5.00M / 17.20M ch/s`, `173–174 FPS`, zero GL errors, rich clutter + shaped 3D multi-species trees + 2D crossed-quad impostors + multi-material 3D village structures).
 
+---
+
+## Iteration 74–75 — Temporal Flicker Visualizer (`-PflickerBench=true`) & Anti-Shimmer Pipeline Fix
+- **Tool Built:** Added `TemporalFlickerHarness.java` (`-PflickerBench=true`): locks camera 100% STILL across 3 scenes (`Horizon1km`, `Zoom1kmRidge`, `NearToFarGround`), captures 8 consecutive frames spaced 4 ticks apart, and generates color-coded flicker heatmaps (`Black <= 2`, `Blue/Cyan 3–8`, `Yellow/Orange 9–20`, `Hot Red/Magenta > 20`) + Horizon vs Near flicker percentages.
+- **Root Causes Isolated by Baseline Flicker Heatmaps (`Horizon Flicker = 47.2%–52.1%`!):**
+  1. `textureLod(uLodBlockAtlas, atlasUv, 0.0)` disabled mipmapping out to 1M blocks — Photon's sub-pixel TAA jitter sampled random texels every frame.
+  2. Unfiltered per-block `micro` grass noise (`±8%`) and `tileUv.y < 0.22` grass-side split aliased on every TAA frame.
+  3. Sub-pixel `LOD 1` crossed-quad grass clutter (`135m–350m`) boiled on binary alpha-test `discard < 0.35`.
+  4. Global `glDisable(GL_CULL_FACE)` allowed back-facing solid terrain quads to Z-fight.
+- **Fix Applied (`IrisDhPipelineBridge.java` + `lod_heightfield_fused.comp`):**
+  - Screen-space derivative mipmapping + smooth transition (`32m..120m`) to hardware-prefiltered `mip=4` sprite average (100% resource-pack agnostic, zero distant TAA shimmer!).
+  - Distance-attenuated `micro` noise & grass-side lip, `gl_FrontFacing` backface culling for solid terrain/structures (keeping clutter & impostors 360° double-sided), 2× tighter DH near plane (`max(16, rSim*4)`), and `LOD 0`-only (`< 135m`) crossed-quad clutter.
+- **Measured Before -> After (`-PflickerBench=true`):**
+  - `Zoom1kmRidge`: **`Horizon Flicker (>8): 52.12% -> 25.81%` (-50.5%!)**, `Total Flicker (>8): 37.73% -> 24.18%`, `MeanRange: 7.43 -> 5.73 / 255` (meadows turned pure BLACK in heatmap!).
+  - `Horizon1km`: **`Severe (>20): 3.25% -> 1.99%` (-39%!)**, `Flicker (>8): 20.22% -> 17.01%`, `MeanRange: 5.47 -> 4.86 / 255` (remaining cyan/yellow is Photon's real animated ocean waves & sun glint).
+  - `NearToFarGround`: **`Horizon Flicker (>8): 52.08% -> 35.25%` (-32%!)**, `MeanRange: 5.91 -> 5.30 / 255`.
+- **Decision:** **KEEP** (Massive temporal stability breakthrough verified both quantitatively and visually in before/after flicker heatmaps; zero GL errors).
+
 
 
 

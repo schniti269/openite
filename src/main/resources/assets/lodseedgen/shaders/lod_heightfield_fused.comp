@@ -390,9 +390,9 @@ void main() {
             }
         }
 
-        // 3d. Surface Clutter & Flora Pass (LOD 0 & LOD 1): 2-quad crossed tall grass, wildflowers, and pumpkins!
-        // Emits directly on top of grass blocks with zero 3D voxel loop overhead (preserves 1M+/3M+ ch/s!).
-        if (uVoxelStep <= 2) {
+        // 3d. Surface Clutter & Flora Pass (LOD 0 ONLY): 2-quad crossed tall grass, wildflowers, and pumpkins!
+        // Restricted to LOD 0 (uVoxelStep == 1) so sub-pixel grass blades never shimmer/boil at 150m-1km!
+        if (uVoxelStep == 1) {
             for (uint cx = 0u; cx < 32u; cx++) {
                 int ly = sLocalY[cx][z];
                 if (ly < 0 || ly >= 31) continue;
