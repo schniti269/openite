@@ -28,3 +28,14 @@ Strict scientific discipline: **Hypothesis → Single Experiment → Measure (`C
 - **Root Cause:** Tectonic 3.0.28 adds a positive terrain-lift term in the outer `Ap2(ADD, Ap2(MIN, SQUEEZE(...), caves), tectonic_lift)` — extracting only the `SQUEEZE` subtree dropped Tectonic's outer `ADD` lift (~7 blocks too low).
 - **Decision:** **REVERTED** (`git checkout -- src/`). Next hypothesis (Iter 60): keep the full outer `Ap2(ADD, ...)` of `router.finalDensity()` and prune ONLY the cave argument of `Ap2(MIN, SQUEEZE(...), caves)`.
 
+---
+
+## Iteration 60 — Full `router.finalDensity()` with Cave Branch Pruned
+- **Hypothesis:** Keeping the outer `Ap2(ADD, ...)` of `router.finalDensity()` while pruning only the cave child of `Ap2(MIN, SQUEEZE, caves)` will hit `< 1.0 blk` MAE across all 3 biomes.
+- **Measured Result:**
+  - `PatchA_Coast`: `MAE 5.45 blk` (`SurfaceMat 39.8%`) — identical regression to Iter 59!
+  - `PatchB_Forest`: `MAE 7.01 blk` (`RMSE 7.29`, nearly constant 7-block offset!).
+- **Root Cause Investigation:** Identical 7-block offset on `PatchB_Forest` even with outer `ADD` included indicates a systematic difference between `chunk.getHeight(OCEAN_FLOOR)` vs `gen.getBaseHeight(OCEAN_FLOOR_WG)` vs `finalDensity > 0.0` (e.g. Tectonic `NoiseChunk` cell-height / surface rule / `New World` saved chunks vs live router).
+- **Decision:** **REVERTED** (`git checkout -- src/`). Next step: print exact 5-way diagnostic `(chunkFloor, getBaseHeight, rawFinalDensY, pslY, gpuSurfY)` on Patch A/B/C to isolate the exact 4–7 block source before making the next edit.
+
+
