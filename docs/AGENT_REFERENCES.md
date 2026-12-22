@@ -28,6 +28,10 @@ Minecraft Java Edition 26.x JARs are **intentionally unobfuscated** (Mojang remo
   - Nvidium (`GL_NV_mesh_shader` task/mesh pipeline): `https://github.com/MCRcortex/nvidium`
   - Voxy (64-bit quads, 6-mip Hi-Z, `glMultiDrawElementsIndirect`, Iris depth-stencil blit): `https://github.com/MCRcortex/voxy`
   - Vulkanite (OpenGL-to-Vulkan external memory/semaphore interop reference for v2): `https://github.com/MCRcortex/vulkanite`
+- **MIT-Licensed SeedGen & Worldgen Reference Projects:**
+  - Seedgen by lyuwenhan (`seedgen/` subdir — MIT, MC 26.3: client-side seed generation, multiplayer seed-hash mismatch detection, `SeedgenGenerationService`, virtual structure/entity/feature mixins, plus `wenhan-client/.../nofog/` for MC 26.x fog mixins): `https://github.com/lyuwenhan/minecraft-java-edition-mods`
+  - SeedLOD by Derpedyea (MIT, MC 26.3: `FastDensity`, `FastPerlin`, `FastSurfaceSampler`, `StructureBaker`, `IrisLods`, and `bench/` automated visual test harness): `https://github.com/Derpedyea/seedlod`
+  - VoxyGen v2 (background worldgen threading without disk bloat): `https://github.com/iSeeEthan/voxy_worldgen_v2`
 
 ---
 
