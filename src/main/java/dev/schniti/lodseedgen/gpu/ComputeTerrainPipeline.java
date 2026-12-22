@@ -21,6 +21,7 @@ public final class ComputeTerrainPipeline implements AutoCloseable {
     private int mesherProgramId = 0;
     private int voxelSsboId = 0;
     private int quadCounterSsboId = 0;
+    private int brickFlagsSsboId = 0;
 
     private int uWorldSeedLoc;
     private int uBrickOriginLoc;
@@ -59,9 +60,13 @@ public final class ComputeTerrainPipeline implements AutoCloseable {
         voxelSsboId = GL46.glCreateBuffers();
         GL46.glNamedBufferStorage(voxelSsboId, totalBytes, GL46.GL_DYNAMIC_STORAGE_BIT);
 
-        // QuadCounter: quadCount, maxQuads, bucketCounts[8] (10 * uint32 = 40 bytes)
+        // Per-slot QuadCounters: 128 slots * 16 uint32 (64-byte cache-line aligned = 8 KB total, zero serialization!)
         quadCounterSsboId = GL46.glCreateBuffers();
-        GL46.glNamedBufferStorage(quadCounterSsboId, 10L * Integer.BYTES, GL46.GL_DYNAMIC_STORAGE_BIT);
+        GL46.glNamedBufferStorage(quadCounterSsboId, (long) SCRATCH_VOXEL_SLOTS * 16L * Integer.BYTES, GL46.GL_DYNAMIC_STORAGE_BIT);
+
+        // Per-slot 16+16 tile occupancy flags (128 * uint32 = 512 bytes)
+        brickFlagsSsboId = GL46.glCreateBuffers();
+        GL46.glNamedBufferStorage(brickFlagsSsboId, (long) SCRATCH_VOXEL_SLOTS * Integer.BYTES, GL46.GL_DYNAMIC_STORAGE_BIT);
 
         LodSeedGenClient.LOGGER.info("Allocated GPU Scratch Voxel Ring: {} MB ({} scratch slots for {} resident bricks)",
                 totalBytes / (1024L * 1024L), SCRATCH_VOXEL_SLOTS, maxResidentBricks);
@@ -107,6 +112,31 @@ public final class ComputeTerrainPipeline implements AutoCloseable {
         dispatchBrickGeneration(nodeKey, scratchSlot, worldSeed, dimensionType, noiseSsboId, 0);
     }
 
+    /** Clears brickFlags ONCE and binds terrain compute program + SSBOs for an entire batch. */
+    public void beginTerrainBatch(int noiseSsboId, int structureSsboId) {
+        GL46.glClearNamedBufferData(brickFlagsSsboId, GL46.GL_R32UI, GL46.GL_RED_INTEGER, GL46.GL_UNSIGNED_INT, (int[]) null);
+        GL46.glUseProgram(terrainProgramId);
+        GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 0, voxelSsboId);
+        if (noiseSsboId != 0) {
+            GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 1, noiseSsboId);
+        }
+        if (structureSsboId != 0) {
+            GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 2, structureSsboId);
+        }
+        GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 3, brickFlagsSsboId);
+    }
+
+    /** Clears all 128 per-slot quad counters ONCE and binds mesher program + SSBOs for an entire batch. */
+    public void beginMesherBatch(int quadPoolSsboId, int brickMetaSsboId) {
+        GL46.glClearNamedBufferData(quadCounterSsboId, GL46.GL_R32UI, GL46.GL_RED_INTEGER, GL46.GL_UNSIGNED_INT, (int[]) null);
+        GL46.glUseProgram(mesherProgramId);
+        GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 0, voxelSsboId);
+        GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 1, quadPoolSsboId);
+        GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 2, quadCounterSsboId);
+        GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 3, brickMetaSsboId);
+        GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 4, brickFlagsSsboId);
+    }
+
     public void dispatchBrickGeneration(long nodeKey, int scratchSlot, long worldSeed, int dimensionType, int noiseSsboId, int structureSsboId) {
         int lod = LodNodeKey.unpackLod(nodeKey);
         int voxelStep = LodNodeKey.voxelSizeBlocks(lod);
@@ -116,22 +146,13 @@ public final class ComputeTerrainPipeline implements AutoCloseable {
         int originY = LodNodeKey.unpackY(nodeKey) * brickWorldSize;
         int originZ = LodNodeKey.unpackZ(nodeKey) * brickWorldSize;
 
-        GL46.glUseProgram(terrainProgramId);
-        GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 0, voxelSsboId);
-        if (noiseSsboId != 0) {
-            GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 1, noiseSsboId);
-        }
-        if (structureSsboId != 0) {
-            GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 2, structureSsboId);
-        }
-
         GL46.glUniform1i(uWorldSeedLoc, (int) (worldSeed ^ (worldSeed >>> 32)));
         GL46.glUniform3i(uBrickOriginLoc, originX, originY, originZ);
         GL46.glUniform1i(uVoxelStepLoc, voxelStep);
         GL46.glUniform1i(uBrickSlotLoc, Math.floorMod(scratchSlot, SCRATCH_VOXEL_SLOTS));
         GL46.glUniform1i(uDimensionTypeLoc, dimensionType);
 
-        int colGroups = LodOctreeManager.SECTION_VOXELS / 8; // 32 / 8 = 4 (local_size_x=8, y=1, z=8 loops 32 ly)
+        int colGroups = LodOctreeManager.SECTION_VOXELS / 16; // 32 / 16 = 2 (local_size_x=16, y=1, z=16 -> 31% fewer noise calls!)
         GL46.glDispatchCompute(colGroups, 1, colGroups);
     }
 
@@ -140,28 +161,34 @@ public final class ComputeTerrainPipeline implements AutoCloseable {
         if (voxelSsboId == 0 || packedVoxels == null || packedVoxels.length != VOXELS_PER_BRICK) {
             return;
         }
-        long byteOffset = (long) Math.floorMod(brickSlot, SCRATCH_VOXEL_SLOTS) * VOXELS_PER_BRICK * Integer.BYTES;
+        int s = Math.floorMod(brickSlot, SCRATCH_VOXEL_SLOTS);
+        long byteOffset = (long) s * VOXELS_PER_BRICK * Integer.BYTES;
         GL46.glNamedBufferSubData(voxelSsboId, byteOffset, packedVoxels);
+        GL46.glNamedBufferSubData(brickFlagsSsboId, (long) s * Integer.BYTES, new int[]{0x0000FFFF});
     }
 
-    /** Runs GPU greedy meshing on a generated voxel brick, emitting 64-bit quads into QuadPool and writing quadCount to BrickMetaBuffer. */
+    /** Runs GPU greedy meshing on a generated voxel brick (batch mode: caller called beginMesherBatch). */
+    public void dispatchGreedyMeshBatched(int brickSlot, int brickIdx, int quadBaseOffset, int quadCapacity) {
+        GL46.glUniform1i(mBrickSlotLoc, Math.floorMod(brickSlot, SCRATCH_VOXEL_SLOTS));
+        GL46.glUniform1ui(mBrickIdxLoc, brickIdx);
+        GL46.glUniform1ui(mQuadBaseOffsetLoc, quadBaseOffset);
+        GL46.glUniform1ui(mQuadCapacityLoc, quadCapacity);
+        GL46.glDispatchCompute(LodOctreeManager.SECTION_VOXELS, 6, 1);
+    }
+
+    /** Runs GPU greedy meshing on a single brick outside a batch (e.g. real Sodium chunk upload). */
     public void dispatchGreedyMesh(int brickSlot, int brickIdx, int quadPoolSsboId, int brickMetaSsboId, int quadBaseOffset, int quadCapacity) {
-        int[] zero = new int[10];
-        GL46.glNamedBufferSubData(quadCounterSsboId, 0, zero);
+        int s = Math.floorMod(brickSlot, SCRATCH_VOXEL_SLOTS);
+        GL46.glNamedBufferSubData(quadCounterSsboId, (long) s * 16L * Integer.BYTES, new int[10]);
 
         GL46.glUseProgram(mesherProgramId);
         GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 0, voxelSsboId);
         GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 1, quadPoolSsboId);
         GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 2, quadCounterSsboId);
         GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 3, brickMetaSsboId);
+        GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 4, brickFlagsSsboId);
 
-        GL46.glUniform1i(mBrickSlotLoc, Math.floorMod(brickSlot, SCRATCH_VOXEL_SLOTS));
-        GL46.glUniform1ui(mBrickIdxLoc, brickIdx);
-        GL46.glUniform1ui(mQuadBaseOffsetLoc, quadBaseOffset);
-        GL46.glUniform1ui(mQuadCapacityLoc, quadCapacity);
-
-        // 32 slices x 6 cardinal faces
-        GL46.glDispatchCompute(LodOctreeManager.SECTION_VOXELS, 6, 1);
+        dispatchGreedyMeshBatched(s, brickIdx, quadBaseOffset, quadCapacity);
     }
 
     /** Call once per batch after all dispatches before mesher or renderer reads the SSBO. */
@@ -175,6 +202,7 @@ public final class ComputeTerrainPipeline implements AutoCloseable {
         GL46.glUseProgram(terrainProgramId);
         GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 0, voxelSsboId);
         if (noiseSsboId != 0) GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 1, noiseSsboId);
+        GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 3, brickFlagsSsboId);
         GL46.glUniform1i(uWorldSeedLoc, (int) (worldSeed ^ (worldSeed >>> 32)));
         GL46.glUniform3i(uBrickOriginLoc, wx, 0, wz);
         GL46.glUniform1i(uVoxelStepLoc, 8);
@@ -206,6 +234,7 @@ public final class ComputeTerrainPipeline implements AutoCloseable {
         GL46.glUseProgram(terrainProgramId);
         GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 0, voxelSsboId);
         if (noiseSsboId != 0) GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 1, noiseSsboId);
+        GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 3, brickFlagsSsboId);
         GL46.glUniform1i(uWorldSeedLoc, 0);
         GL46.glUniform3i(uBrickOriginLoc, wx, 0, wz);
         GL46.glUniform1i(uVoxelStepLoc, 99);
@@ -233,6 +262,7 @@ public final class ComputeTerrainPipeline implements AutoCloseable {
 
     @Override
     public void close() {
+        if (brickFlagsSsboId != 0) GL46.glDeleteBuffers(brickFlagsSsboId);
         if (quadCounterSsboId != 0) GL46.glDeleteBuffers(quadCounterSsboId);
         if (voxelSsboId != 0) GL46.glDeleteBuffers(voxelSsboId);
         if (mesherProgramId != 0) GL46.glDeleteProgram(mesherProgramId);

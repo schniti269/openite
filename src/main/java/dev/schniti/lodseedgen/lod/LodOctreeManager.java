@@ -82,8 +82,9 @@ public final class LodOctreeManager {
             int holeCenterBx = Math.floorDiv(camXi, brickWorldSize);
             int holeCenterBz = Math.floorDiv(camZi, brickWorldSize);
 
-            // Cover ocean seabed (Y=0..31), sea level (Y=32..63), AND tall Tectonic peaks up to Y=256+!
-            int minBy = 0;
+            // Cover ocean seabed, sea level (Y=62), AND tall Tectonic peaks up to Y=256+!
+            // LOD 0 starts at by=1 (Y=32..159, 4 bricks vs 5 = +25% faster, skipping bedrock Y=0..31!)
+            int minBy = (lod == 0) ? 1 : 0;
             int maxBy = (lod == 0) ? 4 : (lod == 1 ? 3 : (lod == 2 ? 1 : 0));
 
             for (int bz = centerBz - ringR; bz < centerBz + ringR; bz++) {

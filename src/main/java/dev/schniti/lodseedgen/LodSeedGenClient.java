@@ -173,7 +173,9 @@ public final class LodSeedGenClient implements ClientModInitializer {
                 config.rSimChunks = Math.max(2, Math.min(64, client.options.renderDistance().get()));
                 octreeManager.updateAroundCamera(client.player.getX(), client.player.getY(), client.player.getZ());
                 detectDimensionChange(client.level);
-                if (Boolean.getBoolean("lodseedgen.selftest")) {
+                if (Boolean.getBoolean("lodseedgen.clinical")) {
+                    tickClinicalBenchmark(client);
+                } else if (Boolean.getBoolean("lodseedgen.selftest")) {
                     tickAutomatedAltitudeTest(client);
                 }
             }
@@ -435,6 +437,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
             }
             if (dispatched == 0) {
                 GL46.glBeginQuery(org.lwjgl.opengl.GL33.GL_TIME_ELAPSED, curQ);
+                computePipeline.beginTerrainBatch(noiseSsbo, structSsbo);
             }
             // Use batch index `dispatched` (0..127) as scratchSlot so parallel bricks NEVER collide in the 128-slot ring!
             computePipeline.dispatchBrickGeneration(nextKey, dispatched, activeWorldSeed, dimType, noiseSsbo, structSsbo);
@@ -446,10 +449,28 @@ public final class LodSeedGenClient implements ClientModInitializer {
         }
 
         if (dispatched > 0) {
+            // Upload brick metadata before starting the mesher compute wave (zero host->GPU stalls between dispatches!)
+            long nowMs = System.currentTimeMillis();
+            for (int i = 0; i < dispatched; i++) {
+                BrickState state = octreeManager.getBrickState(genKeys[i]);
+                if (state != null) {
+                    state.voxelSlot = genSlots[i];
+                    state.firstPageTableIndex = genSlots[i] * PAGES_PER_BRICK;
+                    state.quadCount = 0;
+                    state.tryPromote(BrickProvenance.SEEDGEN_TERRAIN, config.generationEpoch, nowMs);
+                    brickMetaTable.uploadBrick(genSlots[i], state, true);
+                }
+            }
             // Single barrier for all terrain dispatches (eliminates 127 redundant stalls/frame!)
             computePipeline.insertBarrier();
+            computePipeline.beginMesherBatch(quadAllocator.getQuadPoolSsboId(), brickMetaTable.getSsboId());
             for (int i = 0; i < dispatched; i++) {
-                meshUploadedSlot(genKeys[i], genSlots[i], i);
+                computePipeline.dispatchGreedyMeshBatched(
+                        i,
+                        genSlots[i],
+                        genSlots[i] * UnifiedLodRenderer.MAX_QUADS_PER_BRICK,
+                        UnifiedLodRenderer.MAX_QUADS_PER_BRICK
+                );
             }
             computePipeline.insertBarrier();
             GL46.glEndQuery(org.lwjgl.opengl.GL33.GL_TIME_ELAPSED);
@@ -482,6 +503,23 @@ public final class LodSeedGenClient implements ClientModInitializer {
             }
         }
         return slot;
+    }
+
+    private static void meshUploadedSlotBatched(long key, int slot, int scratchSlot) {
+        BrickState state = octreeManager.getBrickState(key);
+        if (state != null) {
+            state.voxelSlot = slot;
+            state.firstPageTableIndex = slot * PAGES_PER_BRICK;
+            state.quadCount = 0;
+            state.tryPromote(BrickProvenance.SEEDGEN_TERRAIN, config.generationEpoch, System.currentTimeMillis());
+            brickMetaTable.uploadBrick(slot, state, true);
+        }
+        computePipeline.dispatchGreedyMeshBatched(
+                scratchSlot,
+                slot,
+                slot * UnifiedLodRenderer.MAX_QUADS_PER_BRICK,
+                UnifiedLodRenderer.MAX_QUADS_PER_BRICK
+        );
     }
 
     private static void meshUploadedSlot(long key, int slot, int scratchSlot) {
@@ -524,6 +562,236 @@ public final class LodSeedGenClient implements ClientModInitializer {
      * - Stage 3: RD=3, pure LOD 2 (4x4 real-worldgen) -> bench_3_lod2.png + PSNR/MAE
      * - Stage 4: RD=3, full LOD curve (Yellow) + 500m aerial horizon (Normal + Yellow).
      */
+    private static int clinicalTick = 0;
+    private static int clinicalStage = 0;
+    private static int clinicalStageStart = 0;
+    private static boolean chunkLossComputed = false;
+
+    /**
+     * Clinical Isolated 6-Chunk Benchmark + Quantitative ChunkLoss Evaluator (-Dlodseedgen.clinical=true):
+     * Isolates a 3x2 chunk patch (X in [112..160], Z in [-144..-112] = 1,536 columns; rest = VOID):
+     * - Computes exact 1,536-column ChunkLoss vs real ServerLevel LevelChunks (Terrain MAE/RMSE, Material %, Vegetation %)
+     * - Close Clinical (~75m, RD=2): LOD 2 -> LOD 1 -> LOD 0 (rest VOID) vs Real Vanilla (RD=12)
+     * - Distance Telephoto Clinical (~220m, FOV=30): LOD 2 -> LOD 1 -> LOD 0 (rest VOID) vs Real Vanilla (RD=20)
+     */
+    private static void tickClinicalBenchmark(Minecraft client) {
+        clinicalTick++;
+        var p = client.player;
+        if (p == null) return;
+        p.setNoGravity(true);
+        p.setDeltaMovement(0.0, 0.0, 0.0);
+
+        final int minX = 112, maxX = 160, minZ = -144, maxZ = -112; // 3x2 = 6 chunks directly ahead!
+
+        if (!chunkLossComputed && clinicalTick == 15 && client.getSingleplayerServer() != null) {
+            chunkLossComputed = true;
+            var srv = client.getSingleplayerServer();
+            srv.execute(() -> evaluateClinicalChunkLoss(srv.overworld(), minX, maxX, minZ, maxZ));
+        }
+
+        int elapsed = clinicalTick - clinicalStageStart;
+        if (clinicalStage <= 3) {
+            // Up-close clinical camera (~75m from center (136, -128))
+            p.setPos(59.0, 95.0, -97.0);
+            p.setYRot(-115.0f);
+            p.setXRot(22.0f);
+            if (clinicalStage == 0) {
+                if (elapsed == 1) {
+                    config.enabled = true;
+                    setDebugMode(0);
+                    client.options.fov().set(70);
+                    client.options.renderDistance().set(2);
+                    dev.schniti.lodseedgen.render.IrisDhPipelineBridge.setRenderSuppressedForReference(false);
+                    dev.schniti.lodseedgen.render.IrisDhPipelineBridge.setClinicalClipBox(minX, maxX, minZ, maxZ);
+                    octreeManager.clear();
+                    if (brickMetaTable != null) brickMetaTable.resetCount();
+                    octreeManager.setForceLod(2);
+                    if (hiZCullingPipeline != null) hiZCullingPipeline.setForceLod(2);
+                }
+                if (elapsed == 45) {
+                    LOGGER.info("[lodseedgen-clinical] Close LOD 2 ready (fps={}) -> clinical_close_lod2.png", client.getFps());
+                    pendingScreenshotName = "clinical_close_lod2.png";
+                }
+                if (elapsed >= 50 && pendingScreenshotName == null) { clinicalStage = 1; clinicalStageStart = clinicalTick; }
+            } else if (clinicalStage == 1) {
+                if (elapsed == 1) {
+                    octreeManager.clear();
+                    if (brickMetaTable != null) brickMetaTable.resetCount();
+                    octreeManager.setForceLod(1);
+                    if (hiZCullingPipeline != null) hiZCullingPipeline.setForceLod(1);
+                }
+                if (elapsed == 45) {
+                    LOGGER.info("[lodseedgen-clinical] Close LOD 1 ready (fps={}) -> clinical_close_lod1.png", client.getFps());
+                    pendingScreenshotName = "clinical_close_lod1.png";
+                }
+                if (elapsed >= 50 && pendingScreenshotName == null) { clinicalStage = 2; clinicalStageStart = clinicalTick; }
+            } else if (clinicalStage == 2) {
+                if (elapsed == 1) {
+                    octreeManager.clear();
+                    if (brickMetaTable != null) brickMetaTable.resetCount();
+                    octreeManager.setForceLod(0);
+                    if (hiZCullingPipeline != null) hiZCullingPipeline.setForceLod(0);
+                }
+                if (elapsed == 45) {
+                    LOGGER.info("[lodseedgen-clinical] Close LOD 0 ready (fps={}) -> clinical_close_lod0.png", client.getFps());
+                    pendingScreenshotName = "clinical_close_lod0.png";
+                }
+                if (elapsed >= 50 && pendingScreenshotName == null) { clinicalStage = 3; clinicalStageStart = clinicalTick; }
+            } else if (clinicalStage == 3) {
+                if (elapsed == 1) {
+                    dev.schniti.lodseedgen.render.IrisDhPipelineBridge.clearClinicalClipBox();
+                    dev.schniti.lodseedgen.render.IrisDhPipelineBridge.setRenderSuppressedForReference(true);
+                    client.options.renderDistance().set(12);
+                }
+                if (elapsed == 120) {
+                    LOGGER.info("[lodseedgen-clinical] Close REAL Vanilla ready (fps={}) -> clinical_close_real.png", client.getFps());
+                    pendingScreenshotName = "clinical_close_real.png";
+                }
+                if (elapsed >= 125 && pendingScreenshotName == null) { clinicalStage = 4; clinicalStageStart = clinicalTick; }
+            }
+            return;
+        }
+
+        // Stages 4..7: Typical LOD Distance (~220m away, Telephoto FOV=30) aimed at exact same 6 chunks!
+        p.setPos(-60.0, 125.0, -38.0);
+        p.setYRot(-114.5f);
+        p.setXRot(14.0f);
+        if (clinicalStage == 4) {
+            if (elapsed == 1) {
+                config.enabled = true;
+                client.options.fov().set(30);
+                client.options.renderDistance().set(2);
+                dev.schniti.lodseedgen.render.IrisDhPipelineBridge.setRenderSuppressedForReference(false);
+                dev.schniti.lodseedgen.render.IrisDhPipelineBridge.setClinicalClipBox(minX, maxX, minZ, maxZ);
+                octreeManager.clear();
+                if (brickMetaTable != null) brickMetaTable.resetCount();
+                octreeManager.setForceLod(2);
+                if (hiZCullingPipeline != null) hiZCullingPipeline.setForceLod(2);
+            }
+            if (elapsed == 45) {
+                LOGGER.info("[lodseedgen-clinical] Dist LOD 2 ready (fps={}) -> clinical_dist_lod2.png", client.getFps());
+                pendingScreenshotName = "clinical_dist_lod2.png";
+            }
+            if (elapsed >= 50 && pendingScreenshotName == null) { clinicalStage = 5; clinicalStageStart = clinicalTick; }
+        } else if (clinicalStage == 5) {
+            if (elapsed == 1) {
+                octreeManager.clear();
+                if (brickMetaTable != null) brickMetaTable.resetCount();
+                octreeManager.setForceLod(1);
+                if (hiZCullingPipeline != null) hiZCullingPipeline.setForceLod(1);
+            }
+            if (elapsed == 45) {
+                LOGGER.info("[lodseedgen-clinical] Dist LOD 1 ready (fps={}) -> clinical_dist_lod1.png", client.getFps());
+                pendingScreenshotName = "clinical_dist_lod1.png";
+            }
+            if (elapsed >= 50 && pendingScreenshotName == null) { clinicalStage = 6; clinicalStageStart = clinicalTick; }
+        } else if (clinicalStage == 6) {
+            if (elapsed == 1) {
+                octreeManager.clear();
+                if (brickMetaTable != null) brickMetaTable.resetCount();
+                octreeManager.setForceLod(0);
+                if (hiZCullingPipeline != null) hiZCullingPipeline.setForceLod(0);
+            }
+            if (elapsed == 45) {
+                LOGGER.info("[lodseedgen-clinical] Dist LOD 0 ready (fps={}) -> clinical_dist_lod0.png", client.getFps());
+                pendingScreenshotName = "clinical_dist_lod0.png";
+            }
+            if (elapsed >= 50 && pendingScreenshotName == null) { clinicalStage = 7; clinicalStageStart = clinicalTick; }
+        } else if (clinicalStage == 7) {
+            if (elapsed == 1) {
+                dev.schniti.lodseedgen.render.IrisDhPipelineBridge.clearClinicalClipBox();
+                dev.schniti.lodseedgen.render.IrisDhPipelineBridge.setRenderSuppressedForReference(true);
+                client.options.renderDistance().set(20);
+            }
+            if (elapsed == 180) {
+                LOGGER.info("[lodseedgen-clinical] Dist REAL Vanilla ready (fps={}) -> clinical_dist_real.png", client.getFps());
+                pendingScreenshotName = "clinical_dist_real.png";
+            }
+            if (elapsed >= 186 && pendingScreenshotName == null) {
+                client.options.fov().set(70);
+                config.enabled = true;
+                octreeManager.setForceLod(-1);
+                if (hiZCullingPipeline != null) hiZCullingPipeline.setForceLod(-1);
+                LOGGER.info("[lodseedgen-clinical] CLINICAL_BENCHMARK_COMPLETE");
+                clinicalStage = 8;
+            }
+        }
+    }
+
+    private static void evaluateClinicalChunkLoss(net.minecraft.server.level.ServerLevel level, int minX, int maxX, int minZ, int maxZ) {
+        try {
+            var gen = level.getChunkSource().getGenerator();
+            var rs = level.getChunkSource().randomState();
+            var psl = rs.router().preliminarySurfaceLevel();
+            int sea = gen.getSeaLevel() - 1;
+            // Fit exact same 2-parameter linear calibration as NoiseRouterGlslCompiler
+            double sumX = 0, sumY = 0, sumXX = 0, sumXY = 0;
+            int nCal = 0;
+            for (int iz = -2; iz <= 2; iz++) {
+                for (int ix = -2; ix <= 2; ix++) {
+                    int bx = ix * 96 + 64, bz = iz * 96 - 128;
+                    double p = psl.compute(new net.minecraft.world.level.levelgen.DensityFunction.SinglePointContext(bx, 0, bz));
+                    int b = gen.getBaseHeight(bx, bz, net.minecraft.world.level.levelgen.Heightmap.Types.OCEAN_FLOOR_WG, level, rs);
+                    double d = b - p;
+                    if (d >= -4.0 && d <= 24.0) {
+                        sumX += p; sumY += b; sumXX += p * p; sumXY += p * b; nCal++;
+                    }
+                }
+            }
+            double scale = 1.0, bias = 8.0;
+            double denom = nCal * sumXX - sumX * sumX;
+            if (nCal >= 8 && denom > 1e-3) {
+                double a = (nCal * sumXY - sumX * sumY) / denom;
+                double b = (sumY - a * sumX) / nCal;
+                if (a >= 0.85 && a <= 1.15 && b >= -16.0 && b <= 28.0) { scale = a; bias = b; }
+            }
+
+            double sumAbs0 = 0, sumSq0 = 0, sumAbs1 = 0, sumSq1 = 0, sumAbs2 = 0, sumSq2 = 0;
+            int matMatch = 0, realTrees = 0, totalCols = 0;
+            var pos = new net.minecraft.core.BlockPos.MutableBlockPos();
+            for (int cz = minZ >> 4; cz < (maxZ >> 4); cz++) {
+                for (int cx = minX >> 4; cx < (maxX >> 4); cx++) {
+                    var chunk = level.getChunk(cx, cz);
+                    for (int lz = 0; lz < 16; lz++) {
+                        for (int lx = 0; lx < 16; lx++) {
+                            int wx = (cx << 4) + lx;
+                            int wz = (cz << 4) + lz;
+                            int realFloor = chunk.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.OCEAN_FLOOR, lx, lz);
+                            int realTop = chunk.getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING, lx, lz);
+                            if (realTop > realFloor + 2) realTrees++;
+
+                            double p0 = NoiseRouterGlslCompiler.evalGpuMatchedSurfaceY(wx, wz);
+                            double p1 = 0.5 * (NoiseRouterGlslCompiler.evalGpuMatchedSurfaceY(wx & ~3, wz & ~3)
+                                    + NoiseRouterGlslCompiler.evalGpuMatchedSurfaceY((wx & ~3) + 4, (wz & ~3) + 4));
+                            double p2 = 0.5 * (NoiseRouterGlslCompiler.evalGpuMatchedSurfaceY(wx & ~7, wz & ~7)
+                                    + NoiseRouterGlslCompiler.evalGpuMatchedSurfaceY((wx & ~7) + 8, (wz & ~7) + 8));
+                            double e0 = Math.abs(p0 - realFloor), e1 = Math.abs(p1 - realFloor), e2 = Math.abs(p2 - realFloor);
+                            sumAbs0 += e0; sumSq0 += e0 * e0;
+                            sumAbs1 += e1; sumSq1 += e1 * e1;
+                            sumAbs2 += e2; sumSq2 += e2 * e2;
+
+                            // Surface material class match (water vs sand vs grass/dirt vs stone/snow)
+                            pos.set(wx, Math.max(0, realFloor - 1), wz);
+                            String realBlock = chunk.getBlockState(pos).getBlock().toString().toLowerCase();
+                            int realCls = (realFloor <= sea) ? 0 : (realBlock.contains("sand") ? 1 : (realBlock.contains("snow") ? 3 : 2));
+                            int gpuCls = (p0 <= sea) ? 0 : (p0 <= sea + 1.5 ? 1 : (p0 > 106.0 ? 3 : 2));
+                            if (realCls == gpuCls) matMatch++;
+                            totalCols++;
+                        }
+                    }
+                }
+            }
+            LOGGER.info("[lodseedgen-clinical] ChunkLoss ({} real cols across 6 chunks): Terrain MAE LOD0={}/LOD1={}/LOD2={} blk (RMSE {}/{}/{}) | SurfaceMat Match={}% | RealCanopy={}%",
+                    totalCols,
+                    String.format("%.2f", sumAbs0 / totalCols), String.format("%.2f", sumAbs1 / totalCols), String.format("%.2f", sumAbs2 / totalCols),
+                    String.format("%.2f", Math.sqrt(sumSq0 / totalCols)), String.format("%.2f", Math.sqrt(sumSq1 / totalCols)), String.format("%.2f", Math.sqrt(sumSq2 / totalCols)),
+                    String.format("%.1f", 100.0 * matMatch / totalCols),
+                    String.format("%.1f", 100.0 * realTrees / totalCols));
+        } catch (Throwable t) {
+            LOGGER.warn("[lodseedgen-clinical] ChunkLoss evaluation failed: {}", t.getMessage());
+        }
+    }
+
     private static void tickAutomatedAltitudeTest(Minecraft client) {
         selftestTick++;
         var p = client.player;
@@ -616,6 +884,61 @@ public final class LodSeedGenClient implements ClientModInitializer {
             if (elapsed == 125) {
                 LOGGER.info("[lodseedgen-bench] Stage 4 350m panorama depth-heatmap (fps={}, rMax={}c) -> bench_5_horizon_500m_yellow.png", client.getFps(), config.rMaxChunks);
                 pendingScreenshotName = "bench_5_horizon_500m_yellow.png";
+            }
+        } else if (elapsed <= 390) {
+            // Stage 5: Telephoto Zoomed Distant Mountain Ground-Truth (RD=32, FOV=30) vs LOD 1 & LOD 2 at realistic ~350-450m distance!
+            p.setPos(p.getX(), 110.0, p.getZ());
+            p.setYRot(-102.0f); // Aim directly at the snow-capped mountain ~380m away
+            p.setXRot(4.0f);
+            if (elapsed == 131) {
+                setDebugMode(0);
+                client.options.fov().set(30); // 2.3x telephoto optical zoom!
+                octreeManager.clear();
+                if (brickMetaTable != null) brickMetaTable.resetCount();
+                dev.schniti.lodseedgen.render.IrisDhPipelineBridge.setRenderSuppressedForReference(true);
+                client.options.renderDistance().set(32);
+                LOGGER.info("[lodseedgen-bench] Stage 5a: Telephoto Zoom Mountain Ground Truth (RD=32, FOV=30, LOD OFF)...");
+            }
+            if (elapsed == 380) {
+                LOGGER.info("[lodseedgen-bench] Stage 5a ready (fps={}, RD=32, FOV=30) -> bench_6_zoom_mountain_real.png", client.getFps());
+                pendingScreenshotName = "bench_6_zoom_mountain_real.png";
+            }
+        } else if (elapsed <= 450) {
+            p.setPos(p.getX(), 110.0, p.getZ());
+            p.setYRot(-102.0f);
+            p.setXRot(4.0f);
+            if (elapsed == 391) {
+                config.enabled = true;
+                client.options.renderDistance().set(6);
+                dev.schniti.lodseedgen.render.IrisDhPipelineBridge.setRenderSuppressedForReference(false);
+                octreeManager.clear();
+                if (brickMetaTable != null) brickMetaTable.resetCount();
+                octreeManager.setForceLod(1);
+                if (hiZCullingPipeline != null) hiZCullingPipeline.setForceLod(1);
+            }
+            if (elapsed == 440) {
+                LOGGER.info("[lodseedgen-bench] Stage 5b ready (fps={}, RD=6 + LOD 1, FOV=30) -> bench_7_zoom_mountain_lod1.png", client.getFps());
+                pendingScreenshotName = "bench_7_zoom_mountain_lod1.png";
+            }
+        } else if (elapsed <= 510) {
+            p.setPos(p.getX(), 110.0, p.getZ());
+            p.setYRot(-102.0f);
+            p.setXRot(4.0f);
+            if (elapsed == 451) {
+                octreeManager.clear();
+                if (brickMetaTable != null) brickMetaTable.resetCount();
+                octreeManager.setForceLod(2);
+                if (hiZCullingPipeline != null) hiZCullingPipeline.setForceLod(2);
+            }
+            if (elapsed == 500) {
+                LOGGER.info("[lodseedgen-bench] Stage 5c ready (fps={}, RD=6 + LOD 2, FOV=30) -> bench_8_zoom_mountain_lod2.png", client.getFps());
+                pendingScreenshotName = "bench_8_zoom_mountain_lod2.png";
+            }
+            if (elapsed == 508) {
+                client.options.fov().set(70);
+                octreeManager.setForceLod(-1);
+                if (hiZCullingPipeline != null) hiZCullingPipeline.setForceLod(-1);
+                LOGGER.info("[lodseedgen-bench] BENCHMARK_ALL_STAGES_COMPLETE");
             }
         }
     }

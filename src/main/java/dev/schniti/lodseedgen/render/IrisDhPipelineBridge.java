@@ -69,6 +69,19 @@ public final class IrisDhPipelineBridge {
     private static double lastCullMs = 0.0;
     private static double lastOpaqueDrawMs = 0.0;
     private static double lastWaterDrawMs = 0.0;
+    private static volatile float clinicalMinX = 1.0f, clinicalMaxX = -1.0f, clinicalMinZ = 1.0f, clinicalMaxZ = -1.0f;
+
+    public static void setClinicalClipBox(float minX, float maxX, float minZ, float maxZ) {
+        clinicalMinX = minX; clinicalMaxX = maxX; clinicalMinZ = minZ; clinicalMaxZ = maxZ;
+    }
+
+    public static void clearClinicalClipBox() {
+        clinicalMinX = 1.0f; clinicalMaxX = -1.0f; clinicalMinZ = 1.0f; clinicalMaxZ = -1.0f;
+    }
+
+    public static boolean isClinicalClipActive() {
+        return clinicalMinX < clinicalMaxX;
+    }
 
     public static double getLastCullMs() { return lastCullMs; }
     public static double getLastOpaqueDrawMs() { return lastOpaqueDrawMs; }
@@ -99,6 +112,7 @@ public final class IrisDhPipelineBridge {
         final int locReverseZ;
         final int locBlockAtlas;
         final int locViewportSize;
+        final int locClinicalBox;
 
         PassProgram(int programId, GlFramebuffer framebuffer,
                     ProgramUniforms uniforms, ProgramSamplers samplers, ProgramImages images) {
@@ -118,6 +132,7 @@ public final class IrisDhPipelineBridge {
             this.locReverseZ = GL20.glGetUniformLocation(programId, "uLodReverseZ");
             this.locBlockAtlas = GL20.glGetUniformLocation(programId, "uLodBlockAtlas");
             this.locViewportSize = GL20.glGetUniformLocation(programId, "uLodViewportSize");
+            this.locClinicalBox = GL20.glGetUniformLocation(programId, "uLodClinicalBox");
         }
 
         void destroy() {
@@ -220,6 +235,12 @@ public final class IrisDhPipelineBridge {
     public static void renderOpaqueIntoIris(IrisRenderingPipeline pipeline) {
         lastCulledBrickCount = 0;
         if (!isActive() || renderSuppressedForReference) {
+            if (sharedDepthTexOpaque != 0) {
+                org.lwjgl.opengl.GL44.glClearTexImage(sharedDepthTexOpaque, 0, GL11.GL_DEPTH_COMPONENT, GL11.GL_FLOAT, new float[]{0.0f});
+            }
+            if (sharedDepthTexFull != 0) {
+                org.lwjgl.opengl.GL44.glClearTexImage(sharedDepthTexFull, 0, GL11.GL_DEPTH_COMPONENT, GL11.GL_FLOAT, new float[]{0.0f});
+            }
             return;
         }
         Minecraft mc = Minecraft.getInstance();
@@ -462,6 +483,9 @@ public final class IrisDhPipelineBridge {
             if (pass.locViewportSize >= 0) {
                 GL20.glUniform2f(pass.locViewportSize, (float) width, (float) height);
             }
+            if (pass.locClinicalBox >= 0) {
+                GL20.glUniform4f(pass.locClinicalBox, clinicalMinX, clinicalMaxX, clinicalMinZ, clinicalMaxZ);
+            }
 
             GL46.glBindBufferBase(GL46.GL_SHADER_STORAGE_BUFFER, 0, metaTable.getSsboId());
             GL46.glBindBufferBase(GL46.GL_SHADER_STORAGE_BUFFER, 1, quadAlloc.getQuadPoolSsboId());
@@ -470,6 +494,10 @@ public final class IrisDhPipelineBridge {
             GL46.glBindBufferBase(GL46.GL_SHADER_STORAGE_BUFFER, 4, bakery.getMaterialUvSsboId());
 
             int atlasId = bakery.getBlockAtlasGlId();
+            if (atlasId == 0) {
+                bakery.rebakeFromActiveResourcePacks();
+                atlasId = bakery.getBlockAtlasGlId();
+            }
             if (atlasId != 0 && pass.locBlockAtlas >= 0) {
                 GL33.glBindSampler(ATLAS_TEXTURE_UNIT, 0);
                 GL46.glBindTextureUnit(ATLAS_TEXTURE_UNIT, atlasId);
@@ -687,9 +715,9 @@ public final class IrisDhPipelineBridge {
                     float scale = float(1 << b.originAndLod.w);
                     vec3 localPos = lodExpandCorner(face, lpos, sz, corner) * scale;
                     vec3 worldPos = vec3(b.originAndLod.xyz) + localPos;
-                    // Keep ocean water top surface 100% flush at Y=63.0 across ALL LOD 0..9 rings (zero seams!)
+                    // Keep ocean water top surface 100% flush with MC fluid height (62 + 8/9 = 62.8889) across ALL LOD rings!
                     if (matId == 4u && face == 1u) {
-                        worldPos.y = 63.0;
+                        worldPos.y = 62.8889;
                     }
 
                     uvec2 m = lodMaterials[min(matId, 1023u)];
@@ -739,6 +767,7 @@ public final class IrisDhPipelineBridge {
                 uniform int uLodDebugHighlight;
                 uniform int uLodReverseZ;
                 uniform vec2 uLodViewportSize;
+                uniform vec4 uLodClinicalBox;
 
                 vec3 lodDistanceHeatmap(float distBlocks, float worldY) {
                     // Log2 distance heatmap: 64m (red) -> 1km (yellow) -> 8km (green) -> 64km (cyan) -> 256km (blue) -> 1M+ blocks (magenta)
@@ -777,6 +806,12 @@ public final class IrisDhPipelineBridge {
         String mainPrefix = """
                 void main() {
                     """ + matFilter + """
+                    if (uLodClinicalBox.x < uLodClinicalBox.y) {
+                        if (vLodWorldPos.x < uLodClinicalBox.x || vLodWorldPos.x > uLodClinicalBox.y
+                                || vLodWorldPos.z < uLodClinicalBox.z || vLodWorldPos.z > uLodClinicalBox.w) {
+                            discard;
+                        }
+                    }
                     {
                         vec2 lodUv = gl_FragCoord.xy / max(uLodViewportSize, vec2(1.0));
                         ivec2 dSize = textureSize(depthtex0, 0);
@@ -801,34 +836,49 @@ public final class IrisDhPipelineBridge {
                         } else if (uLodDebugHighlight == 2) {
                             adjusted_color = vec3(1.0, 0.96, 0.0);
                         } else {
-                            vec4 uvRect = lodMatUvs[min(vLodMatId, 1023u)];
+                            // Grass blocks (matId 2/20) have green top (face<=1) and brown dirt+grass-lip vertical sides (face>=2)!
+                            bool isGrassSide = ((vLodMatId == 2u || vLodMatId == 20u) && vLodFace >= 2u);
+                            uint sampleMat = isGrassSide ? 10u : vLodMatId;
+                            vec4 uvRect = lodMatUvs[min(sampleMat, 1023u)];
                             vec3 texRgb = vec3(0.62);
+                            vec2 tileUv = (vLodFace <= 1u) ? fract(vLodWorldPos.xz)
+                                        : ((vLodFace <= 3u) ? vec2(fract(vLodWorldPos.x), 1.0 - fract(vLodWorldPos.y))
+                                                            : vec2(fract(vLodWorldPos.z), 1.0 - fract(vLodWorldPos.y)));
                             if (uvRect.z > 0.00001 && uvRect.w > 0.00001) {
-                                vec2 tileUv = (vLodFace <= 1u) ? fract(vLodWorldPos.xz)
-                                            : ((vLodFace <= 3u) ? fract(vLodWorldPos.xy) : fract(vLodWorldPos.zy));
                                 vec2 atlasUv = uvRect.xy + (0.04 + 0.92 * tileUv) * uvRect.zw;
                                 texRgb = textureLod(uLodBlockAtlas, atlasUv, 0.0).rgb;
                             }
-                            if (vLodMatId == 2u) {
-                                adjusted_color = clamp(texRgb * vec3(0.55, 0.80, 0.34), 0.0, 1.0);
+                            if (isGrassSide) {
+                                // Top 22% of grass block side gets green grass lip; lower 78% is warm MC dirt!
+                                if (tileUv.y < 0.22) {
+                                    vec3 grassTint = (vLodMatId == 20u) ? vec3(0.45, 0.62, 0.32) : vec3(0.55, 0.80, 0.34);
+                                    adjusted_color = clamp(texRgb * grassTint * 1.15, 0.0, 1.0);
+                                } else {
+                                    adjusted_color = clamp(texRgb * 0.92, 0.0, 1.0);
+                                }
+                            } else if (vLodMatId == 2u) {
+                                float micro = 0.94 + 0.12 * fract(sin(dot(floor(vLodWorldPos.xz), vec2(12.9898, 78.233))) * 43758.5453);
+                                adjusted_color = clamp(texRgb * vec3(0.55, 0.80, 0.34) * micro, 0.0, 1.0);
                             } else if (vLodMatId == 20u) {
                                 adjusted_color = clamp(texRgb * vec3(0.45, 0.62, 0.32), 0.0, 1.0);
                             } else if (vLodMatId == 5u) {
                                 adjusted_color = clamp(texRgb * vec3(0.96, 0.94, 0.88), 0.0, 1.0);
                             } else if (vLodMatId == 3u) {
-                                adjusted_color = vec3(0.86, 0.89, 0.92);
+                                adjusted_color = clamp(texRgb * vec3(0.92, 0.95, 0.98), 0.0, 1.0);
                             } else if (vLodMatId == 16u || vLodMatId == 17u || vLodMatId == 18u) {
                                 adjusted_color = clamp(texRgb * vLodTintColor * 1.45, 0.0, 1.0);
+                            } else if (vLodMatId == 24u) {
+                                adjusted_color = clamp(texRgb * vec3(0.32, 0.56, 0.28), 0.0, 1.0);
                             } else {
-                                adjusted_color = clamp(texRgb * 0.85, 0.0, 1.0);
+                                adjusted_color = clamp(texRgb * 0.88, 0.0, 1.0);
                             }
-                            // Apply directional slope shadow + canopy/valley AO so distant mountains & forests have rich 3D relief!
-                            adjusted_color *= mix(0.54, 1.05, vLodSkyLight);
+                            // Apply gentle valley/slope relief and clamp strictly to [0,1] so bright snow never wraps in pack_unorm_2x8!
+                            adjusted_color = clamp(adjusted_color * mix(0.74, 1.02, vLodSkyLight), 0.0, 1.0);
                         }
                         gbuffer_data_0.x = pack_unorm_2x8(adjusted_color.rg)""";
                 frag = gbuf0Matcher.replaceFirst(Matcher.quoteReplacement(atlasOverride));
                 frag = frag.replace("gbuffer_data_0.w = pack_unorm_2x8(light_levels);",
-                        "gbuffer_data_0.w = pack_unorm_2x8(vec2(0.0, vLodSkyLight));");
+                        "gbuffer_data_0.w = pack_unorm_2x8(vec2(0.0, mix(0.84, 1.0, vLodSkyLight)));");
             }
         } else {
             frag = frag.replace("gbuffer_data.w = pack_unorm_2x8(dither_8bit(light_levels, 0.5));",

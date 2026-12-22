@@ -15,7 +15,11 @@ loom {
         client {
             if (project.hasProperty("quickPlayWorld")) {
                 programArgs "--quickPlaySingleplayer", project.property("quickPlayWorld").toString()
-                vmArg "-Dlodseedgen.selftest=true"
+                if (project.hasProperty("clinicalBench")) {
+                    vmArg "-Dlodseedgen.clinical=true"
+                } else {
+                    vmArg "-Dlodseedgen.selftest=true"
+                }
             }
         }
     }

@@ -92,8 +92,20 @@ public final class GpuStructureStampExtractor implements AutoCloseable {
                         int wx = (cx << 4) + 8;
                         int wz = (cz << 4) + 8;
                         int baseY = (int) rs.router().preliminarySurfaceLevel().compute(new DensityFunction.SinglePointContext(wx, 0, wz)) + 8;
-                        if (baseY <= seaLevel) {
-                            continue; // Skip ocean-only placements for surface buildings
+                        if (baseY <= seaLevel || baseY > 98) {
+                            continue; // Skip ocean-only or steep snow-cliff placements for surface buildings
+                        }
+                        // Exact vanilla+modded biome validity check: never stamp desert temples/villages on wrong biomes!
+                        var biome = gen.getBiomeSource().getNoiseBiome(wx >> 2, baseY >> 2, wz >> 2, rs.sampler());
+                        boolean biomeValid = false;
+                        for (var entry : set.structures()) {
+                            if (entry.structure().value().biomes().contains(biome)) {
+                                biomeValid = true;
+                                break;
+                            }
+                        }
+                        if (!biomeValid) {
+                            continue;
                         }
                         float radius = (style == 0) ? 26.0f : (style == 1 ? 8.0f : (style == 2 ? 12.0f : 10.0f));
                         float height = (style == 0) ? 8.0f : (style == 1 ? 15.0f : (style == 2 ? 11.0f : 9.0f));

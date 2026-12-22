@@ -18,14 +18,23 @@ layout(std430, binding = 1) writeonly buffer QuadPool {
     uint64_t quads[];
 };
 
-layout(std430, binding = 2) buffer QuadCounter {
+struct BrickQuadCounter {
     uint quadCount;
     uint maxQuads;
     uint bucketCounts[8];
+    uint pad[6]; // 64-byte cache-line aligned per scratch slot (zero cross-brick serialization!)
+};
+
+layout(std430, binding = 2) buffer QuadCounter {
+    BrickQuadCounter counters[];
 };
 
 layout(std430, binding = 3) buffer BrickMetaBuffer {
     BrickGpuMeta bricks[];
+};
+
+layout(std430, binding = 4) readonly buffer BrickFlagsBuffer {
+    uint brickFlags[];
 };
 
 uniform int uBrickSlot;
@@ -36,9 +45,13 @@ uniform uint uQuadCapacity;
 shared uint sSliceMask[BRICK_DIM]; // 1024-bit occupancy row cache (128 bytes)
 shared uint sSliceData[BRICK_DIM * BRICK_DIM]; // 32x32 slice (4 KB, well inside 32 KB Ada limit)
 
-uint readVoxel(int x, int y, int z) {
+uint readVoxel(int x, int y, int z, uint bFlags) {
     if (x < 0 || x >= int(BRICK_DIM) || y < 0 || y >= int(BRICK_DIM) || z < 0 || z >= int(BRICK_DIM)) {
         return 0u;
+    }
+    uint tileIdx = (uint(x) >> 4u) + ((uint(z) >> 4u) << 1u);
+    if (((bFlags >> tileIdx) & 1u) == 0u) {
+        return (((bFlags >> (16u + tileIdx)) & 1u) != 0u) ? 0x00F00001u : 0u;
     }
     uint localIndex = uint(x) + (uint(z) * BRICK_DIM) + (uint(y) * BRICK_DIM * BRICK_DIM);
     return voxels[uint(uBrickSlot) * BRICK_VOXELS + localIndex];
@@ -68,8 +81,8 @@ void emitQuad(uint face, uint w, uint h, uvec3 pos, uint voxel) {
 
     uint baseIdx = 0u;
     if (subgroupElect()) {
-        baseIdx = atomicAdd(quadCount, warpCount);
-        atomicAdd(bucketCounts[bucket], warpCount);
+        baseIdx = atomicAdd(counters[uBrickSlot].quadCount, warpCount);
+        atomicAdd(counters[uBrickSlot].bucketCounts[bucket], warpCount);
     }
     baseIdx = subgroupBroadcastFirst(baseIdx);
 
@@ -87,11 +100,16 @@ void main() {
     if (sliceIdx >= BRICK_DIM || face >= 6u || face == 0u) {
         return; // Skip face 0 (-Y undersides): invisible on distant terrain, cuts mesher cost 17%!
     }
-    // Skip outer brick border slices BEFORE reading any voxels (zero-cost early exit!)
-    if ((face == 2u && sliceIdx == 0u) || (face == 3u && sliceIdx == BRICK_DIM - 1u)
-            || (face == 4u && sliceIdx == 0u) || (face == 5u && sliceIdx == BRICK_DIM - 1u)) {
+    // 1-instruction early exit for 100% air or 100% solid underground bricks (skips ~70% of LOD 0/1 bricks!)
+    uint bFlags = brickFlags[uBrickSlot];
+    if ((bFlags & 0xFFFFu) == 0u) {
+        if (sliceIdx == 0u && face == 1u && tid == 0u) {
+            bricks[uBrickIdx].pageAndCounts.y = 0u;
+        }
         return;
     }
+    bool isOuterBorder = (face == 2u && sliceIdx == 0u) || (face == 3u && sliceIdx == BRICK_DIM - 1u)
+            || (face == 4u && sliceIdx == 0u) || (face == 5u && sliceIdx == BRICK_DIM - 1u);
 
     // Build 32x32 exposed face mask for this (face, sliceIdx)
     uint rowAny = 0u;
@@ -106,15 +124,24 @@ void main() {
         else if (face == 4u) { p = ivec3(int(sliceIdx), int(v), int(u)); nOffset = ivec3(-1, 0,  0); }
         else                 { p = ivec3(int(sliceIdx), int(v), int(u)); nOffset = ivec3( 1, 0,  0); }
 
-        uint cur = readVoxel(p.x, p.y, p.z);
+        uint cur = readVoxel(p.x, p.y, p.z, bFlags);
         uint curMat = cur & 0xFFFFu;
         bool exposed = false;
         if (curMat != 0u) {
-            bool skipTopStone = (face == 1u && sliceIdx == BRICK_DIM - 1u && (curMat == 1u || curMat == 9u || curMat == 10u));
-            if (!skipTopStone) {
-                uint nb = readVoxel(p.x + nOffset.x, p.y + nOffset.y, p.z + nOffset.z);
-                uint nbMat = nb & 0xFFFFu;
-                exposed = isTranslucentMat(curMat) ? (nbMat == 0u) : !isSolidOrOpaque(nb);
+            if (isOuterBorder) {
+                // Skip underground/solid-tile borders at top of brick so no dark gray stone rim ever leaks!
+                bool skipBorder = (p.y == int(BRICK_DIM) - 1 && (curMat == 1u || curMat == 9u || curMat == 10u));
+                if (!skipBorder) {
+                    uint above = readVoxel(p.x, p.y + 1, p.z, bFlags);
+                    exposed = !isSolidOrOpaque(above);
+                }
+            } else {
+                bool skipTopStone = (face == 1u && sliceIdx == BRICK_DIM - 1u && (curMat == 1u || curMat == 9u || curMat == 10u));
+                if (!skipTopStone) {
+                    uint nb = readVoxel(p.x + nOffset.x, p.y + nOffset.y, p.z + nOffset.z, bFlags);
+                    uint nbMat = nb & 0xFFFFu;
+                    exposed = isTranslucentMat(curMat) ? (nbMat == 0u) : !isSolidOrOpaque(nb);
+                }
             }
         }
         uint outV = exposed ? cur : 0u;
@@ -156,9 +183,9 @@ void main() {
     }
 
     barrier();
-    // Write final quadCount directly into BrickMetaBuffer (zero CPU readback!)
+    // Write final quadCount directly into BrickMetaBuffer atomically (zero race across 192 WGs!)
     if (tid == 0u) {
-        uint clamped = min(quadCount, uQuadCapacity);
-        bricks[uBrickIdx].pageAndCounts.y = clamped;
+        uint clamped = min(counters[uBrickSlot].quadCount, uQuadCapacity);
+        atomicMax(bricks[uBrickIdx].pageAndCounts.y, clamped);
     }
 }
