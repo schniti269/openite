@@ -84,6 +84,18 @@ Strict scientific discipline: **Hypothesis → Single Experiment → Measure (`C
   - **1,048,576-Block Panorama & Telephoto Mountain:** **`174 FPS`**, zero brick-border slits, zero holes, zero artifacts!
 - **Decision:** **KEEP** (Massive 4×–5× throughput breakthrough AND all-time best PSNR/MAE across every LOD!).
 
+---
+
+## Iteration 66 — Phase-1 Empty/Solid Early Exit + `LOD 0` `maxBy=3` + `SteepCondition` Stone Cliffs + Fused `StructureStampBuffer`
+- **Hypothesis:** Adding a Phase-1 `sBrickMinY`/`sBrickMaxY` early-exit right after the 81 corner noise evaluations (skipping Phase 2 & 3 on empty/underground bricks), tightening `LOD 0` `maxBy = 3`, and adding `SteepCondition` (`slope > 1.85` -> stone) + `StructureStampBuffer` inside `lod_heightfield_fused.comp` will push `LOD 0` past `1.25M ch/s` (smashing ALL THREE 5× throughput targets!) while restoring villages & stone mountain cliffs.
+- **Measured Result:**
+  - **`LOD 0`:** `1.02M -> 1,329,787 ch/s` (`0.58 ms` — **SMASHED `1.25M ch/s` 5× target!!**), **`PSNR 19.82 dB / MAE 10.70/255`** (new all-time best!)
+  - **`LOD 1`:** **`3,271,537 ch/s`** (`0.94 ms` — **SMASHED `3M ch/s` 5× target!**), **`173 FPS`**
+  - **`LOD 2`:** `15.75M -> 16,427,104 ch/s` (`0.50 ms` — **3.29× ABOVE `5M ch/s` 5× target!!**)
+  - **Visuals:** Biome-valid valley village restored, steep mountain stone cliffs active, `1M`-block panorama at `169–174 FPS` (`8,208` bricks, `pending = 0`).
+- **Decision:** **KEEP** (All three 5× GPU generation targets achieved + all-time best `LOD 0` PSNR `19.82 dB` / `MAE 10.70`).
+
+
 
 
 

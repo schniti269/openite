@@ -509,6 +509,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
                         activeWorldSeed,
                         dimType,
                         noiseSsbo,
+                        structSsbo,
                         quadAllocator.getQuadPoolSsboId(),
                         brickMetaTable.getSsboId()
                 );

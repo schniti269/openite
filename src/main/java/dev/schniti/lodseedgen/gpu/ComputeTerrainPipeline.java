@@ -149,7 +149,7 @@ public final class ComputeTerrainPipeline implements AutoCloseable {
     public void dispatchFusedBatchSingleCall(
             long[] nodeKeys, int[] brickSlots, int count,
             int quadCapacity, long worldSeed, int dimensionType,
-            int noiseSsboId, int quadPoolSsboId, int brickMetaSsboId
+            int noiseSsboId, int structureSsboId, int quadPoolSsboId, int brickMetaSsboId
     ) {
         if (count <= 0 || fusedProgramId == 0) return;
         int n = Math.min(count, SCRATCH_VOXEL_SLOTS);
@@ -176,6 +176,9 @@ public final class ComputeTerrainPipeline implements AutoCloseable {
         GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 2, quadPoolSsboId);
         GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 3, brickMetaSsboId);
         GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 4, fusedBatchSsboId);
+        if (structureSsboId != 0) {
+            GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 5, structureSsboId);
+        }
         GL46.glUniform1i(fWorldSeedLoc, (int) (worldSeed ^ (worldSeed >>> 32)));
         GL46.glDispatchCompute(n, 1, 1);
     }

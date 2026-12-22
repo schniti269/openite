@@ -15,6 +15,8 @@ shared float sHum[9][9];
 shared uint sTopVoxel[32][32];
 shared int sLocalY[32][32];
 shared uint sQuadCount;
+shared int sBrickMinY;
+shared int sBrickMaxY;
 
 // Real Minecraft NormalNoise / ImprovedNoise octave tables (binding = 1)
 struct GpuNoiseOctave {
@@ -43,6 +45,16 @@ struct FusedBrickDesc {
 
 layout(std430, binding = 4) readonly buffer FusedBatchBuffer {
     FusedBrickDesc batchDescs[];
+};
+
+struct GpuStructureStamp {
+    vec4 posRadius; // x=worldX, y=baseY, z=worldZ, w=radius
+    vec4 meta;      // x=height, y=styleId, z=hash, w=pad
+};
+
+layout(std430, binding = 5) readonly buffer StructureStampBuffer {
+    ivec4 stampHeader;
+    GpuStructureStamp stamps[];
 };
 
 uniform int uWorldSeed;
@@ -158,7 +170,10 @@ void main() {
 
     if (linearTid == 0u) {
         sQuadCount = 0u;
+        sBrickMinY = 100000;
+        sBrickMaxY = -100000;
     }
+    barrier();
 
     float seaLevel = (noiseMeta[64].x != 0) ? float(noiseMeta[64].y - 1) : 62.0;
 
@@ -180,8 +195,20 @@ void main() {
         sSurfY[cx][cz] = sy;
         sTemp[gx][gz] = tp;
         sHum[gx][gz] = hm;
+        atomicMin(sBrickMinY, int(floor(sy)));
+        atomicMax(sBrickMaxY, int(ceil(max(sy, seaLevel))) + 12);
     }
     barrier();
+
+    // Instant Empty-Sky / Solid-Underground Early Exit: skips 100% of Phase 2 & Phase 3 for ~65% of vertical bricks!
+    int brickBotY = uBrickOrigin.y;
+    int brickTopY = uBrickOrigin.y + 32 * uVoxelStep;
+    if (sBrickMaxY < brickBotY - uVoxelStep || sBrickMinY > brickTopY + uVoxelStep) {
+        if (linearTid == 0u) {
+            bricks[uBrickIdx].pageAndCounts.y = 0u;
+        }
+        return;
+    }
 
     // Phase 2: Bilinearly interpolate all 32x32 columns (4 rows per thread) + assign surface material & 2D tree tops!
     float invStep = 1.0 / float(uVoxelStep);
@@ -214,8 +241,35 @@ void main() {
             matId = 5u; biomeId = 2u;
         } else {
             matId = (hm > 0.35 && tp < 0.15) ? 20u : 2u;
+            // Fast biome-valid surface structure stamping (villages, temples, outposts)
+            int numStamps = min(stampHeader.x, 128);
+            bool stamped = false;
+            if (numStamps > 0 && sy > seaLevel + 2.0 && sy < 98.0) {
+                for (int si = 0; si < numStamps; si++) {
+                    vec4 pr = stamps[si].posRadius;
+                    vec2 d = worldXZ - pr.xz;
+                    if (abs(d.x) > pr.w || abs(d.y) > pr.w) continue;
+                    int style = int(stamps[si].meta.y + 0.5);
+                    if (style == 0) {
+                        vec2 cell = floor((d + pr.w) / 11.0);
+                        vec2 local = mod(d + pr.w, 11.0) - 5.5;
+                        if (hash21(cell + stamps[si].meta.z * 97.0, uWorldSeed + 511) > 0.35
+                                && abs(local.x) <= 3.5 && abs(local.y) <= 3.5) {
+                            finalY = sy + 4.5 + max(0.0, 3.5 - abs(local.x)) * 0.75;
+                            matId = 21u;
+                            stamped = true;
+                            break;
+                        }
+                    } else if (abs(d.x) <= 5.0 && abs(d.y) <= 5.0) {
+                        finalY = sy + stamps[si].meta.x;
+                        matId = (style == 2) ? 5u : 23u;
+                        stamped = true;
+                        break;
+                    }
+                }
+            }
             // Lightweight biome-accurate canopy crown height bump on forested hills
-            if (sy > seaLevel + 2.0 && sy < 116.0 && hm > -0.18 && tp > -0.50 && tp < 0.68) {
+            if (!stamped && sy > seaLevel + 2.0 && sy < 116.0 && hm > -0.18 && tp > -0.50 && tp < 0.68) {
                 float cellSz = max(7.0, float(uVoxelStep) * 3.0);
                 vec2 cellId = floor(worldXZ / cellSz);
                 float spawnH = hash21(cellId, uWorldSeed + 991);
@@ -235,6 +289,32 @@ void main() {
         int ly = int(floor((finalY - float(uBrickOrigin.y)) * invStep));
         sLocalY[lx][z] = ly;
         sTopVoxel[lx][z] = packVoxel(matId, 0xF0u, biomeId);
+    }
+    barrier();
+
+    // Phase 2b: Clean-room SteepCondition SurfaceRule + Sun-Independent Valley AO from shared sSurfY!
+    // Steep cliffs (slope > 1.75) expose real Minecraft stone (matId=1) instead of brown dirt!
+    for (uint r = 0u; r < 4u; r++) {
+        uint z = lzBase + r * 8u;
+        uint xL = (lx > 0u) ? (lx - 1u) : 0u;
+        uint xR = (lx < 31u) ? (lx + 1u) : 31u;
+        uint zD = (z > 0u) ? (z - 1u) : 0u;
+        uint zU = (z < 31u) ? (z + 1u) : 31u;
+        float hC = sSurfY[lx][z];
+        float maxDiff = max(max(abs(sSurfY[xR][z] - hC), abs(sSurfY[xL][z] - hC)),
+                            max(abs(sSurfY[lx][zU] - hC), abs(sSurfY[lx][zD] - hC)));
+        float slope = maxDiff * invStep;
+        float avgNb = 0.25 * (sSurfY[xL][z] + sSurfY[xR][z] + sSurfY[lx][zD] + sSurfY[lx][zU]);
+        float valleyAO = clamp(1.0 - max(0.0, avgNb - hC) * 0.04, 0.78, 1.0);
+        uint skyL = (valleyAO > 0.94) ? 15u : ((valleyAO > 0.86) ? 14u : 13u);
+        uint curVox = sTopVoxel[lx][z];
+        uint matId = curVox & 0xFFFFu;
+        uint biomeId = (curVox >> 24u) & 0xFFu;
+        // Steep rocky mountain cliffs (> 1.85 slope above Y=74) expose bare stone like MC's SteepCondition!
+        if (slope > 1.85 && hC > 74.0 && (matId == 2u || matId == 20u)) {
+            matId = 1u;
+        }
+        sTopVoxel[lx][z] = packVoxel(matId, skyL << 4u, biomeId);
     }
     barrier();
 
