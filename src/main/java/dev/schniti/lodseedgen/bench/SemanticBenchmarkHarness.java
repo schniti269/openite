@@ -1,0 +1,365 @@
+package dev.schniti.lodseedgen.bench;
+
+import dev.schniti.lodseedgen.LodSeedGenClient;
+import dev.schniti.lodseedgen.worldgen.NoiseRouterGlslCompiler;
+import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.levelgen.Heightmap;
+import org.joml.Matrix4f;
+import org.joml.Vector4f;
+
+import javax.imageio.ImageIO;
+import java.awt.Color;
+import java.awt.Font;
+import java.awt.Graphics2D;
+import java.awt.image.BufferedImage;
+import java.io.File;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
+
+/**
+ * Clinical Semantic Negative-Image & FLIP-Inspired Edge+Color Verification Harness (-PsemanticBench=true).
+ *
+ * Projects every real LevelChunk visible surface block inside an isolated 4-6 chunk patch into screen space
+ * using the exact locked camera View-Projection matrix, then compares the Real Ground Truth render against
+ * LOD 0 / 1 / 2 / 3 renders to produce:
+ *   1. Color-Coded Semantic Negative Image (neg_<patch>_<mode>_lod<L>.png):
+ *        - BLACK  (#000000): Match within perceptual tolerance
+ *        - RED    (#FF2020): Terrain Geometry / Elevation loss (|realY - lodY| >= 1.5)
+ *        - GREEN  (#00FF40): Trees & Canopy loss (logs, leaves)
+ *        - LIME   (#D8FF00): Surface Clutter & Flora loss (tall grass, ferns, flowers, pumpkins, snow layers)
+ *        - MAGENTA(#FF00FF): Structures & Buildings loss (planks, cobble, roofs, fences, torches, paths)
+ *        - CYAN   (#00E5FF): Water / Ice / Seabed / Kelp loss
+ *        - ORANGE (#FF8800): Material / Texture / Shading mismatch (right geometry & class, wrong albedo/light)
+ *   2. 3-Panel Diagnostic Strip (strip_<patch>_<mode>_lod<L>.png): [ Real | LOD | Semantic Negative ]
+ *   3. Structured FLIP-inspired Edge+Color score + Pixel MAE + exact Per-Class Loss %.
+ */
+public final class SemanticBenchmarkHarness {
+    public static final int CLS_SKY     = 0;
+    public static final int CLS_GEO     = 1;
+    public static final int CLS_TREE    = 2;
+    public static final int CLS_CLUTTER = 3;
+    public static final int CLS_STRUCT  = 4;
+    public static final int CLS_WATER   = 5;
+    public static final int CLS_SHADE   = 6;
+
+    private static final int COL_MATCH   = 0xFF000000;
+    private static final int COL_GEO     = 0xFFFF2020; // Red
+    private static final int COL_TREE    = 0xFF00FF40; // Bright Green
+    private static final int COL_CLUTTER = 0xFFD8FF00; // Lime Yellow
+    private static final int COL_STRUCT  = 0xFFFF00FF; // Magenta
+    private static final int COL_WATER   = 0xFF00E5FF; // Cyan
+    private static final int COL_SHADE   = 0xFFFF8800; // Orange
+
+    public record PatchSpec(
+            String name,
+            int minX, int maxX, int minZ, int maxZ,
+            double closeCamX, double closeCamY, double closeCamZ, float closeYaw, float closePitch, float closeFov,
+            double distCamX, double distCamY, double distCamZ, float distYaw, float distPitch, float distFov
+    ) {}
+
+    public static final PatchSpec[] PATCHES = new PatchSpec[] {
+            // Patch 1: Rich Village + Forest + Meadow Clutter (tall grass, flowers, trees, houses!)
+            new PatchSpec("ForestVillage", 240, 288, -240, -208,
+                    195.0, 102.0, -188.0, -120.0f, 18.0f, 65.0f,
+                    115.0, 132.0, -142.0, -120.0f, 16.0f, 30.0f),
+            // Patch 2: Coastal Bay + Beach + Terraced Hills + Water/Kelp
+            new PatchSpec("CoastBay", 112, 160, -144, -112,
+                    59.0, 95.0, -97.0, -115.0f, 22.0f, 70.0f,
+                    -60.0, 125.0, -38.0, -114.5f, 14.0f, 30.0f),
+            // Patch 3: Steep Tectonic Mountain + Snow Layers + Cliffs
+            new PatchSpec("MountainSnow", 592, 640, -352, -320,
+                    540.0, 138.0, -295.0, -122.0f, 18.0f, 65.0f,
+                    440.0, 165.0, -235.0, -122.0f, 15.0f, 30.0f)
+    };
+
+    private SemanticBenchmarkHarness() {}
+
+    /** Classifies any vanilla or modded Minecraft BlockState into one of our 5 ground-truth semantic classes. */
+    public static int classifyBlock(BlockState state) {
+        if (state == null || state.isAir()) return CLS_SKY;
+        String id = state.getBlock().toString().toLowerCase();
+        if (id.contains("water") || id.contains("ice") || id.contains("kelp") || id.contains("seagrass") || id.contains("bubble")) {
+            return CLS_WATER;
+        }
+        if (id.contains("leaves") || id.contains("log") || id.contains("wood") && !id.contains("planks") && !id.contains("stairs") && !id.contains("slab") && !id.contains("fence")) {
+            return CLS_TREE;
+        }
+        if (id.contains("planks") || id.contains("cobblestone") || id.contains("bricks") || id.contains("stairs")
+                || id.contains("slab") || id.contains("fence") || id.contains("door") || id.contains("glass")
+                || id.contains("torch") || id.contains("lantern") || id.contains("hay") || id.contains("dirt_path")
+                || id.contains("wall") || id.contains("chest") || id.contains("bed") || id.contains("wool")
+                || id.contains("crafting") || id.contains("furnace") || id.contains("farmland") || id.contains("wheat")
+                || id.contains("carrots") || id.contains("potatoes") || id.contains("composter")) {
+            return CLS_STRUCT;
+        }
+        if (id.contains("short_grass") || id.contains("tall_grass") || id.contains("fern") || id.contains("flower")
+                || id.contains("poppy") || id.contains("dandelion") || id.contains("daisy") || id.contains("tulip")
+                || id.contains("cornflower") || id.contains("bluet") || id.contains("allium") || id.contains("orchid")
+                || id.contains("lily") || id.contains("rose") || id.contains("lilac") || id.contains("peony")
+                || id.contains("bush") || id.contains("pumpkin") || id.contains("melon") || id.contains("vine")
+                || id.contains("sugar_cane") || id.contains("mushroom") || id.contains("bamboo") || id.contains("leaf_litter")
+                || id.contains("wildflowers") || id.contains("pink_petals") || id.equals("block{minecraft:snow}")) {
+            return CLS_CLUTTER;
+        }
+        return CLS_GEO;
+    }
+
+    /**
+     * Projects the real LevelChunk surface blocks inside patch [minX..maxX, minZ..maxZ] into screen space
+     * and evaluates the LOD image against the Real Ground Truth image, generating:
+     *   - neg_<patch>_<mode>_lod<L>.png (Color-Coded Semantic Negative Image)
+     *   - strip_<patch>_<mode>_lod<L>.png (3-Panel [ Real | LOD | Negative ] Strip)
+     *   - Structured console report with FLIP-inspired Edge+Color score, Pixel MAE, and LossByClass %.
+     */
+    public static void evaluateAndSave(
+            ServerLevel level,
+            PatchSpec patch,
+            String mode,
+            int lodLevel,
+            double camX, double camY, double camZ,
+            float yawDeg, float pitchDeg, float fovDeg,
+            File realFile,
+            File lodFile,
+            Path outDir
+    ) {
+        try {
+            if (!realFile.exists() || !lodFile.exists()) {
+                LodSeedGenClient.LOGGER.warn("[ClinicalSemantic] Missing capture for {} {} lod={}", patch.name, mode, lodLevel);
+                return;
+            }
+            Files.createDirectories(outDir);
+            BufferedImage realImg = ImageIO.read(realFile);
+            BufferedImage lodImg = ImageIO.read(lodFile);
+            int w = realImg.getWidth();
+            int h = realImg.getHeight();
+
+            // 1. Build exact screen-space semantic class + height-error z-buffer from REAL LevelChunks!
+            int[] semMap = new int[w * h];
+            float[] zBuf = new float[w * h];
+            boolean[] geoErrMap = new boolean[w * h];
+            Arrays.fill(zBuf, Float.POSITIVE_INFINITY);
+
+            Matrix4f vp = buildViewProj(camX, camY, camZ, yawDeg, pitchDeg, fovDeg, (float) w / (float) h);
+            projectRealChunksToScreen(level, patch, vp, w, h, semMap, zBuf, geoErrMap);
+
+            // 2. Compute luminance arrays for 3x3 Sobel edge-feature detection (FLIP-inspired feature channel!)
+            float[] realLum = new float[w * h];
+            float[] lodLum = new float[w * h];
+            for (int y = 0; y < h; y++) {
+                for (int x = 0; x < w; x++) {
+                    int rRgb = realImg.getRGB(x, y);
+                    int lRgb = lodImg.getRGB(x, y);
+                    realLum[y * w + x] = (0.2126f * ((rRgb >> 16) & 255) + 0.7152f * ((rRgb >> 8) & 255) + 0.0722f * (rRgb & 255)) / 255.0f;
+                    lodLum[y * w + x]  = (0.2126f * ((lRgb >> 16) & 255) + 0.7152f * ((lRgb >> 8) & 255) + 0.0722f * (lRgb & 255)) / 255.0f;
+                }
+            }
+
+            // Sample sky reference from LOD image left edge to also include any LOD overflow pixels outside real mask
+            int skyRgb = lodImg.getRGB(Math.min(20, w - 1), (int) (h * 0.45));
+            int skyR = (skyRgb >> 16) & 255, skyG = (skyRgb >> 8) & 255, skyB = skyRgb & 255;
+
+            BufferedImage negImg = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
+            long totalPatchPx = 0;
+            double sumMae = 0.0;
+            double sumFlip = 0.0;
+            long[] classErrCount = new long[7];
+
+            for (int y = 0; y < h; y++) {
+                for (int x = 0; x < w; x++) {
+                    int idx = y * w + x;
+                    int cls = semMap[idx];
+                    int lRgb = lodImg.getRGB(x, y);
+                    int lR = (lRgb >> 16) & 255, lG = (lRgb >> 8) & 255, lB = lRgb & 255;
+                    boolean lodDrawn = (x >= w / 5 && x < w * 4 / 5 && y >= h / 6 && y < h * 5 / 6)
+                            && (Math.abs(lR - skyR) + Math.abs(lG - skyG) + Math.abs(lB - skyB) > 28);
+
+                    if (cls == CLS_SKY && !lodDrawn) {
+                        negImg.setRGB(x, y, 0xFF0E1016); // Dark void background outside target patch
+                        continue;
+                    }
+                    totalPatchPx++;
+                    int rRgb = realImg.getRGB(x, y);
+                    int rR = (rRgb >> 16) & 255, rG = (rRgb >> 8) & 255, rB = rRgb & 255;
+
+                    // Perceptual color error (weighted RGB approx of CIELAB delta-E, 0..1)
+                    float dr = (rR - lR) / 255.0f;
+                    float dg = (rG - lG) / 255.0f;
+                    float db = (rB - lB) / 255.0f;
+                    float colorErr = (float) Math.sqrt(0.30f * dr * dr + 0.59f * dg * dg + 0.11f * db * db);
+                    double maePx = (Math.abs(rR - lR) + Math.abs(rG - lG) + Math.abs(rB - lB)) / 3.0;
+                    sumMae += maePx;
+
+                    // Sobel 3x3 edge-feature difference (catches missing grass blades, tree leaves, roofs!)
+                    float edgeDiff = 0.0f;
+                    if (x > 0 && x < w - 1 && y > 0 && y < h - 1) {
+                        float rEdge = sobelMag(realLum, w, x, y);
+                        float lEdge = sobelMag(lodLum, w, x, y);
+                        edgeDiff = Math.min(1.0f, Math.abs(rEdge - lEdge));
+                    }
+                    float flipPx = Math.min(1.0f, 0.65f * colorErr + 0.35f * edgeDiff);
+                    sumFlip += flipPx;
+
+                    // Perceptual match threshold (~0.065 FLIP / ~14/255)
+                    if (flipPx < 0.065f) {
+                        negImg.setRGB(x, y, COL_MATCH);
+                    } else {
+                        int errCls;
+                        if (cls == CLS_TREE) errCls = CLS_TREE;
+                        else if (cls == CLS_CLUTTER) errCls = CLS_CLUTTER;
+                        else if (cls == CLS_STRUCT) errCls = CLS_STRUCT;
+                        else if (cls == CLS_WATER) errCls = CLS_WATER;
+                        else if (cls == CLS_SKY || geoErrMap[idx]) errCls = CLS_GEO;
+                        else errCls = CLS_SHADE;
+
+                        classErrCount[errCls]++;
+                        int baseCol = switch (errCls) {
+                            case CLS_GEO     -> COL_GEO;
+                            case CLS_TREE    -> COL_TREE;
+                            case CLS_CLUTTER -> COL_CLUTTER;
+                            case CLS_STRUCT  -> COL_STRUCT;
+                            case CLS_WATER   -> COL_WATER;
+                            default          -> COL_SHADE;
+                        };
+                        // Modulate brightness by error severity so severe missing objects glow vividly
+                        float intensity = Math.min(1.0f, 0.35f + flipPx * 2.2f);
+                        int oR = Math.min(255, (int) (((baseCol >> 16) & 255) * intensity));
+                        int oG = Math.min(255, (int) (((baseCol >> 8) & 255) * intensity));
+                        int oB = Math.min(255, (int) ((baseCol & 255) * intensity));
+                        negImg.setRGB(x, y, 0xFF000000 | (oR << 16) | (oG << 8) | oB);
+                    }
+                }
+            }
+
+            String tag = patch.name + "_" + mode + "_lod" + lodLevel;
+            ImageIO.write(negImg, "png", outDir.resolve("neg_" + tag + ".png").toFile());
+
+            // 3. Compose 3-Panel Diagnostic Strip: [ Real Ground Truth | LOD L Render | Semantic Negative Image ]
+            int pw = Math.min(w, 640);
+            int ph = (int) Math.round((double) h * pw / w);
+            int barH = 34;
+            BufferedImage strip = new BufferedImage(pw * 3, ph + barH, BufferedImage.TYPE_INT_RGB);
+            Graphics2D g = strip.createGraphics();
+            g.setColor(new Color(14, 16, 22));
+            g.fillRect(0, 0, pw * 3, ph + barH);
+            g.drawImage(realImg, 0, barH, pw, ph, null);
+            g.drawImage(lodImg, pw, barH, pw, ph, null);
+            g.drawImage(negImg, pw * 2, barH, pw, ph, null);
+            g.setFont(new Font("SansSerif", Font.BOLD, 14));
+            g.setColor(Color.WHITE);
+            g.drawString("REAL GROUND TRUTH (" + patch.name + " " + mode + ")", 10, 22);
+            g.drawString("LOD " + lodLevel + " RENDER", pw + 10, 22);
+            double denom = Math.max(1.0, (double) totalPatchPx);
+            double flipMean = sumFlip / denom;
+            double maeMean = sumMae / denom;
+            String legend = String.format("NEGATIVE | FLIP=%.3f MAE=%.1f | R:Geo %.0f%% G:Tree %.0f%% Y:Clut %.0f%% M:Str %.0f%% C:Wat %.0f%% O:Shd %.0f%%",
+                    flipMean, maeMean,
+                    100.0 * classErrCount[CLS_GEO] / denom,
+                    100.0 * classErrCount[CLS_TREE] / denom,
+                    100.0 * classErrCount[CLS_CLUTTER] / denom,
+                    100.0 * classErrCount[CLS_STRUCT] / denom,
+                    100.0 * classErrCount[CLS_WATER] / denom,
+                    100.0 * classErrCount[CLS_SHADE] / denom);
+            g.setFont(new Font("SansSerif", Font.BOLD, 11));
+            g.drawString(legend, pw * 2 + 6, 21);
+            g.dispose();
+            ImageIO.write(strip, "png", outDir.resolve("strip_" + tag + ".png").toFile());
+
+            LodSeedGenClient.LOGGER.info(
+                    "[ClinicalSemantic] patch={} mode={} lod={} | FLIP_EdgeColor={} | PixelMAE={}/255 | LossByClass: Geo={}% Tree={}% Clutter={}% Struct={}% Water={}% Shade={}% (px={})",
+                    patch.name, mode, lodLevel,
+                    String.format("%.4f", flipMean),
+                    String.format("%.2f", maeMean),
+                    String.format("%.1f", 100.0 * classErrCount[CLS_GEO] / denom),
+                    String.format("%.1f", 100.0 * classErrCount[CLS_TREE] / denom),
+                    String.format("%.1f", 100.0 * classErrCount[CLS_CLUTTER] / denom),
+                    String.format("%.1f", 100.0 * classErrCount[CLS_STRUCT] / denom),
+                    String.format("%.1f", 100.0 * classErrCount[CLS_WATER] / denom),
+                    String.format("%.1f", 100.0 * classErrCount[CLS_SHADE] / denom),
+                    totalPatchPx
+            );
+        } catch (Throwable t) {
+            LodSeedGenClient.LOGGER.warn("[ClinicalSemantic] Failed on {} {} lod={}: {}", patch.name, mode, lodLevel, t.getMessage());
+        }
+    }
+
+    private static float sobelMag(float[] lum, int w, int x, int y) {
+        int i = y * w + x;
+        float gx = -lum[i - w - 1] + lum[i - w + 1] - 2f * lum[i - 1] + 2f * lum[i + 1] - lum[i + w - 1] + lum[i + w + 1];
+        float gy = -lum[i - w - 1] - 2f * lum[i - w] - lum[i - w + 1] + lum[i + w - 1] + 2f * lum[i + w] + lum[i + w + 1];
+        return (float) Math.sqrt(gx * gx + gy * gy) * 0.25f;
+    }
+
+    private static Matrix4f buildViewProj(double camX, double camY, double camZ, float yawDeg, float pitchDeg, float fovDeg, float aspect) {
+        // Minecraft camera convention: yaw=0 faces +Z, yaw=-90 faces +X; pitch>0 looks down
+        double yawRad = Math.toRadians(yawDeg);
+        double pitchRad = Math.toRadians(pitchDeg);
+        float fx = (float) (-Math.sin(yawRad) * Math.cos(pitchRad));
+        float fy = (float) (-Math.sin(pitchRad));
+        float fz = (float) (Math.cos(yawRad) * Math.cos(pitchRad));
+        Matrix4f view = new Matrix4f().lookAt(
+                (float) camX, (float) (camY + 1.62), (float) camZ,
+                (float) camX + fx, (float) (camY + 1.62) + fy, (float) camZ + fz,
+                0.0f, 1.0f, 0.0f
+        );
+        Matrix4f proj = new Matrix4f().perspective((float) Math.toRadians(fovDeg), aspect, 0.1f, 2048.0f);
+        return proj.mul(view);
+    }
+
+    private static void projectRealChunksToScreen(
+            ServerLevel level, PatchSpec patch, Matrix4f vp, int w, int h,
+            int[] semMap, float[] zBuf, boolean[] geoErrMap
+    ) {
+        BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
+        Vector4f clip = new Vector4f();
+        for (int cz = patch.minZ >> 4; cz < (patch.maxZ >> 4); cz++) {
+            for (int cx = patch.minX >> 4; cx < (patch.maxX >> 4); cx++) {
+                var chunk = level.getChunk(cx, cz);
+                for (int lz = 0; lz < 16; lz++) {
+                    for (int lx = 0; lx < 16; lx++) {
+                        int wx = (cx << 4) + lx;
+                        int wz = (cz << 4) + lz;
+                        int floorY = chunk.getHeight(Heightmap.Types.OCEAN_FLOOR, lx, lz);
+                        int topY = Math.max(floorY, chunk.getHeight(Heightmap.Types.WORLD_SURFACE, lx, lz));
+                        double gpuY = NoiseRouterGlslCompiler.evalGpuMatchedSurfaceY(wx, wz);
+                        boolean geoErr = Math.abs(floorY - gpuY) >= 1.5;
+
+                        int yStart = Math.max(0, floorY - 3);
+                        int yEnd = Math.min(319, topY + 1);
+                        for (int wy = yEnd; wy >= yStart; wy--) {
+                            pos.set(wx, wy, wz);
+                            BlockState bs = chunk.getBlockState(pos);
+                            int cls = classifyBlock(bs);
+                            if (cls == CLS_SKY) continue;
+
+                            clip.set(wx + 0.5f, wy + 0.5f, wz + 0.5f, 1.0f).mul(vp);
+                            if (clip.w <= 0.1f) continue;
+                            float ndcX = clip.x / clip.w;
+                            float ndcY = clip.y / clip.w;
+                            if (ndcX < -1.05f || ndcX > 1.05f || ndcY < -1.05f || ndcY > 1.05f) continue;
+                            int sx = (int) ((ndcX * 0.5f + 0.5f) * w);
+                            int sy = (int) ((0.5f - ndcY * 0.5f) * h);
+                            // Splat size proportional to 1 / distance so 1x1x1 blocks cover their true screen footprint
+                            int rad = Math.max(1, Math.min(10, (int) Math.ceil((h * 0.65f) / clip.w)));
+                            int x0 = Math.max(0, sx - rad), x1 = Math.min(w - 1, sx + rad);
+                            int y0 = Math.max(0, sy - rad), y1 = Math.min(h - 1, sy + rad);
+                            for (int py = y0; py <= y1; py++) {
+                                int row = py * w;
+                                for (int px = x0; px <= x1; px++) {
+                                    int idx = row + px;
+                                    if (clip.w < zBuf[idx]) {
+                                        zBuf[idx] = clip.w;
+                                        semMap[idx] = cls;
+                                        geoErrMap[idx] = geoErr;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

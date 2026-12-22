@@ -106,6 +106,17 @@ Strict scientific discipline: **Hypothesis → Single Experiment → Measure (`C
   - 100% of the remaining yellow error stripes are 2–3 block rolling hills (and their morning shadows) omitted by `preliminarySurfaceLevel()` because it drops `BlendedNoise`.
 - **Decision:** **KEEP** (Multi-biome clinical harness extended & pushed; root cause of remaining pixel MAE isolated with 100% precision).
 
+---
+
+## Iteration 69 — Part 1 Semantic Negative-Image & FLIP-Inspired Edge+Color Harness (`-PsemanticBench=true`)
+- **Implementation:** Built `SemanticBenchmarkHarness.java` projecting real `ServerLevel` `LevelChunk` block states into 6 color-coded semantic classes (`Red=Geo`, `Green=Tree`, `Lime=Clutter`, `Magenta=Struct`, `Cyan=Water`, `Orange=Shade`), computing FLIP-inspired perceptual color + 3×3 Sobel edge-feature scores, and auto-saving 24 full-res negative images + 24 3-panel `[Real | LOD | Semantic Negative]` diagnostic strips across 3 patches × 2 camera modes × 4 LODs (`LOD 0..3`).
+- **Baseline Per-Class Semantic Loss (`lod_heightfield_fused.comp`):**
+  - `ForestVillage` (`close`, `LOD 0`): `FLIP=0.0718`, `MAE=22.66/255` | **`Geo=14.7%`, `Clutter=13.7%` (Lime Yellow)**, `Shade=3.6%`
+  - `CoastBay` (`dist`, `LOD 0..3`): `FLIP=0.0482 -> 0.0587`, **`MAE=13.18 -> 16.75/255`** | **`Geo=15.2%`, `Clutter=7.9%`**, `Shade=2.8%`
+  - `MountainSnow` (`close`, `LOD 0..3`): `FLIP=0.0665 -> 0.0835`, `MAE=19.46 -> 25.79/255` | **`Tree=16.4% -> 18.9%` (Bright Green)**, `Geo=12.3%`, `Clutter=2.2%`, **`Shade=0.0%`**
+- **Decision:** **KEEP** (Part 1 verification harness complete & pushed; largest detail deficits are now quantitatively pinpointed: `Tree=16.4–22.8%` and `Clutter=7.9–16.2%`!).
+
+
 
 
 

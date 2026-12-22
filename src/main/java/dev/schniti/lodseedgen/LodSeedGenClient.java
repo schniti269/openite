@@ -173,7 +173,9 @@ public final class LodSeedGenClient implements ClientModInitializer {
                 config.rSimChunks = Math.max(2, Math.min(64, client.options.renderDistance().get()));
                 octreeManager.updateAroundCamera(client.player.getX(), client.player.getY(), client.player.getZ());
                 detectDimensionChange(client.level);
-                if (Boolean.getBoolean("lodseedgen.clinical")) {
+                if (Boolean.getBoolean("lodseedgen.semantic")) {
+                    tickSemanticBenchmark(client);
+                } else if (Boolean.getBoolean("lodseedgen.clinical")) {
                     tickClinicalBenchmark(client);
                 } else if (Boolean.getBoolean("lodseedgen.selftest")) {
                     tickAutomatedAltitudeTest(client);
@@ -604,6 +606,138 @@ public final class LodSeedGenClient implements ClientModInitializer {
      * - Stage 3: RD=3, pure LOD 2 (4x4 real-worldgen) -> bench_3_lod2.png + PSNR/MAE
      * - Stage 4: RD=3, full LOD curve (Yellow) + 500m aerial horizon (Normal + Yellow).
      */
+    private static int semTick = 0;
+    private static int semPatchIdx = 0; // 0..2 (ForestVillage, CoastBay, MountainSnow)
+    private static int semModeIdx = 0;  // 0=close, 1=dist
+    private static int semStepIdx = 0;  // 0=LOD0, 1=LOD1, 2=LOD2, 3=LOD3, 4=REAL
+    private static int semStepStart = 0;
+    private static boolean semEvalStarted = false;
+
+    /**
+     * Part 1 Semantic Negative-Image & FLIP Verification Harness (-PsemanticBench=true):
+     * Captures exact same isolated 6-chunk patch at LOD 0, 1, 2, 3 (rest=VOID) vs REAL Vanilla+Sodium+Photon
+     * across 3 rich patches (ForestVillage, CoastBay, MountainSnow) x 2 camera modes (close, dist),
+     * then projects real LevelChunk BlockStates into 6 semantic classes and generates 3-panel strips + FLIP scores.
+     */
+    private static void tickSemanticBenchmark(Minecraft client) {
+        semTick++;
+        var p = client.player;
+        if (p == null) return;
+        p.setNoGravity(true);
+        p.setDeltaMovement(0.0, 0.0, 0.0);
+        showHud = false;
+
+        if (semTick == 1 && client.getSingleplayerServer() != null) {
+            var srv = client.getSingleplayerServer();
+            srv.execute(() -> {
+                var src = srv.createCommandSourceStack().withSuppressedOutput();
+                srv.getCommands().performPrefixedCommand(src, "time set 4000");
+                srv.getCommands().performPrefixedCommand(src, "weather clear 100000");
+                srv.getCommands().performPrefixedCommand(src, "gamerule doDaylightCycle false");
+            });
+        }
+
+        var patches = dev.schniti.lodseedgen.bench.SemanticBenchmarkHarness.PATCHES;
+        if (semPatchIdx >= patches.length) {
+            if (!semEvalStarted && pendingScreenshotName == null && client.getSingleplayerServer() != null) {
+                semEvalStarted = true;
+                client.options.fov().set(70);
+                showHud = true;
+                config.enabled = true;
+                dev.schniti.lodseedgen.render.IrisDhPipelineBridge.clearClinicalClipBox();
+                dev.schniti.lodseedgen.render.IrisDhPipelineBridge.setRenderSuppressedForReference(false);
+                octreeManager.setForceLod(-1);
+                if (hiZCullingPipeline != null) hiZCullingPipeline.setForceLod(-1);
+                var srv = client.getSingleplayerServer();
+                srv.execute(() -> {
+                    var ow = srv.overworld();
+                    java.nio.file.Path outDir = java.nio.file.Path.of("semantic");
+                    for (var patch : patches) {
+                        for (int m = 0; m < 2; m++) {
+                            String mode = (m == 0) ? "close" : "dist";
+                            double cx = (m == 0) ? patch.closeCamX() : patch.distCamX();
+                            double cy = (m == 0) ? patch.closeCamY() : patch.distCamY();
+                            double cz = (m == 0) ? patch.closeCamZ() : patch.distCamZ();
+                            float yaw = (m == 0) ? patch.closeYaw() : patch.distYaw();
+                            float pitch = (m == 0) ? patch.closePitch() : patch.distPitch();
+                            float fov = (m == 0) ? patch.closeFov() : patch.distFov();
+                            java.io.File realF = new java.io.File("sem_" + patch.name() + "_" + mode + "_real.png");
+                            for (int lod = 0; lod <= 3; lod++) {
+                                java.io.File lodF = new java.io.File("sem_" + patch.name() + "_" + mode + "_lod" + lod + ".png");
+                                dev.schniti.lodseedgen.bench.SemanticBenchmarkHarness.evaluateAndSave(
+                                        ow, patch, mode, lod, cx, cy, cz, yaw, pitch, fov, realF, lodF, outDir);
+                            }
+                        }
+                    }
+                    LOGGER.info("[ClinicalSemantic] SEMANTIC_BENCHMARK_COMPLETE");
+                });
+            }
+            return;
+        }
+
+        var patch = patches[semPatchIdx];
+        String mode = (semModeIdx == 0) ? "close" : "dist";
+        double cx = (semModeIdx == 0) ? patch.closeCamX() : patch.distCamX();
+        double cy = (semModeIdx == 0) ? patch.closeCamY() : patch.distCamY();
+        double cz = (semModeIdx == 0) ? patch.closeCamZ() : patch.distCamZ();
+        float yaw = (semModeIdx == 0) ? patch.closeYaw() : patch.distYaw();
+        float pitch = (semModeIdx == 0) ? patch.closePitch() : patch.distPitch();
+        int fov = Math.round((semModeIdx == 0) ? patch.closeFov() : patch.distFov());
+
+        p.setPos(cx, cy, cz);
+        p.setYRot(yaw);
+        p.setXRot(pitch);
+
+        int elapsed = semTick - semStepStart;
+        if (semStepIdx <= 3) {
+            if (elapsed == 1) {
+                config.enabled = true;
+                setDebugMode(0);
+                client.options.fov().set(fov);
+                client.options.renderDistance().set(2);
+                dev.schniti.lodseedgen.render.IrisDhPipelineBridge.setRenderSuppressedForReference(false);
+                dev.schniti.lodseedgen.render.IrisDhPipelineBridge.setClinicalClipBox(patch.minX(), patch.maxX(), patch.minZ(), patch.maxZ());
+                octreeManager.clear();
+                if (brickMetaTable != null) brickMetaTable.resetCount();
+                octreeManager.setForceLod(semStepIdx);
+                if (hiZCullingPipeline != null) hiZCullingPipeline.setForceLod(semStepIdx);
+            }
+            if (elapsed == 35 && pendingScreenshotName == null) {
+                pendingScreenshotName = "sem_" + patch.name() + "_" + mode + "_lod" + semStepIdx + ".png";
+                semStepStart = semTick + 10000;
+            } else if (semStepStart > semTick && pendingScreenshotName == null) {
+                semStepIdx++;
+                semStepStart = semTick;
+            }
+        } else {
+            if (elapsed == 1) {
+                dev.schniti.lodseedgen.render.IrisDhPipelineBridge.clearClinicalClipBox();
+                dev.schniti.lodseedgen.render.IrisDhPipelineBridge.setRenderSuppressedForReference(true);
+                client.options.fov().set(fov);
+                client.options.renderDistance().set(semModeIdx == 0 ? 12 : 20);
+            }
+            int c0x = patch.minX() >> 4, c0z = patch.minZ() >> 4;
+            int c1x = (patch.maxX() - 1) >> 4, c1z = (patch.maxZ() - 1) >> 4;
+            boolean loaded = client.level != null
+                    && client.level.getChunkSource().hasChunk(c0x, c0z)
+                    && client.level.getChunkSource().hasChunk(c1x, c1z);
+            int minWait = (semModeIdx == 0) ? 80 : 120;
+            if (elapsed >= minWait && (loaded || elapsed >= 210) && pendingScreenshotName == null) {
+                LOGGER.info("[ClinicalSemantic] Captured REAL {} {} (fps={}, loaded={})", patch.name(), mode, client.getFps(), loaded);
+                pendingScreenshotName = "sem_" + patch.name() + "_" + mode + "_real.png";
+                semStepStart = semTick + 10000;
+            } else if (semStepStart > semTick && pendingScreenshotName == null) {
+                semStepIdx = 0;
+                semModeIdx++;
+                if (semModeIdx >= 2) {
+                    semModeIdx = 0;
+                    semPatchIdx++;
+                }
+                semStepStart = semTick;
+            }
+        }
+    }
+
     private static int clinicalTick = 0;
     private static int clinicalStage = 0;
     private static int clinicalStageStart = 0;
