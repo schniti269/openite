@@ -581,12 +581,29 @@ public final class LodSeedGenClient implements ClientModInitializer {
         p.setNoGravity(true);
         p.setDeltaMovement(0.0, 0.0, 0.0);
 
-        final int minX = 112, maxX = 160, minZ = -144, maxZ = -112; // 3x2 = 6 chunks directly ahead!
+        // Lock sun angle (time=4000), clear weather, and hide HUD for 100% deterministic clinical captures!
+        showHud = false;
+        if (clinicalTick == 1 && client.getSingleplayerServer() != null) {
+            var srv = client.getSingleplayerServer();
+            srv.execute(() -> {
+                var src = srv.createCommandSourceStack().withSuppressedOutput();
+                srv.getCommands().performPrefixedCommand(src, "time set 4000");
+                srv.getCommands().performPrefixedCommand(src, "weather clear 100000");
+                srv.getCommands().performPrefixedCommand(src, "gamerule doDaylightCycle false");
+            });
+        }
+
+        final int minX = 112, maxX = 160, minZ = -144, maxZ = -112; // Patch A: Coastal bay + beach (6 chunks)
 
         if (!chunkLossComputed && clinicalTick == 15 && client.getSingleplayerServer() != null) {
             chunkLossComputed = true;
             var srv = client.getSingleplayerServer();
-            srv.execute(() -> evaluateClinicalChunkLoss(srv.overworld(), minX, maxX, minZ, maxZ));
+            srv.execute(() -> {
+                var ow = srv.overworld();
+                evaluateClinicalChunkLoss(ow, "PatchA_Coast", 112, 160, -144, -112);
+                evaluateClinicalChunkLoss(ow, "PatchB_Forest", 256, 304, -240, -208);
+                evaluateClinicalChunkLoss(ow, "PatchC_Mountain", 640, 688, -400, -368);
+            });
         }
 
         int elapsed = clinicalTick - clinicalStageStart;
@@ -709,6 +726,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
             }
             if (elapsed >= 186 && pendingScreenshotName == null) {
                 client.options.fov().set(70);
+                showHud = true;
                 config.enabled = true;
                 octreeManager.setForceLod(-1);
                 if (hiZCullingPipeline != null) hiZCullingPipeline.setForceLod(-1);
@@ -718,7 +736,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
         }
     }
 
-    private static void evaluateClinicalChunkLoss(net.minecraft.server.level.ServerLevel level, int minX, int maxX, int minZ, int maxZ) {
+    private static void evaluateClinicalChunkLoss(net.minecraft.server.level.ServerLevel level, String patchName, int minX, int maxX, int minZ, int maxZ) {
         try {
             var gen = level.getChunkSource().getGenerator();
             var rs = level.getChunkSource().randomState();
@@ -781,8 +799,8 @@ public final class LodSeedGenClient implements ClientModInitializer {
                     }
                 }
             }
-            LOGGER.info("[lodseedgen-clinical] ChunkLoss ({} real cols across 6 chunks): Terrain MAE LOD0={}/LOD1={}/LOD2={} blk (RMSE {}/{}/{}) | SurfaceMat Match={}% | RealCanopy={}%",
-                    totalCols,
+            LOGGER.info("[lodseedgen-clinical] ChunkLoss[{}] ({} real cols): Terrain MAE LOD0={}/LOD1={}/LOD2={} blk (RMSE {}/{}/{}) | SurfaceMat Match={}% | RealCanopy={}%",
+                    patchName, totalCols,
                     String.format("%.2f", sumAbs0 / totalCols), String.format("%.2f", sumAbs1 / totalCols), String.format("%.2f", sumAbs2 / totalCols),
                     String.format("%.2f", Math.sqrt(sumSq0 / totalCols)), String.format("%.2f", Math.sqrt(sumSq1 / totalCols)), String.format("%.2f", Math.sqrt(sumSq2 / totalCols)),
                     String.format("%.1f", 100.0 * matMatch / totalCols),

@@ -210,10 +210,42 @@ public final class NoiseRouterGlslCompiler {
                 "[lodseedgen-bench] Vegetation Biome Subsampling Parity (64 pts, forest={}/64): LOD1={}% | LOD2={}% | Structure Placement Error=0.0 chunks (exact ChunkGeneratorStructureState)",
                 forestPts, String.format("%.1f", 100.0 * vegMatch1 / nPts), String.format("%.1f", 100.0 * vegMatch2 / nPts));
 
+        // Log top 4 levels of router.finalDensity() AST so we can cleanly extract the cave-free sloped_cheese surface branch!
+        LodSeedGenClient.LOGGER.info("[lodseedgen-ast] finalDensity AST: {}", c.describeAst(router.finalDensity(), 0, 4));
         LodSeedGenClient.LOGGER.info(
                 "Compiled live NoiseRouter SSA -> GLSL 460 ({} SSA locals, {} noises, densityThresh={}, calibratedBias=+{}, maxNoiseErr={} @ch{}, {} fallback {}, sightlineProbes=[{}])",
                 c.varCounter, c.noises.size(), String.format("%.4f", calibratedThresh), String.format("%.1f", calibratedBias), String.format("%.6f", maxNoiseErr), worstNoiseIdx, c.unsupportedCount, c.unsupportedNames, probe);
         return new CompiledRouter(out.toString(), c.noises, seaLevel, c.varCounter, c.unsupportedCount);
+    }
+
+    private String describeAst(DensityFunction df, int depth, int maxDepth) {
+        if (df == null) return "null";
+        df = unwrapTransparent(df);
+        String cn = df.getClass().getSimpleName();
+        if (depth >= maxDepth) return cn;
+        if (cn.equals("Ap2")) {
+            return "Ap2(" + invokeNoArg(df, "type") + ", "
+                    + describeAst((DensityFunction) invokeNoArg(df, "argument1"), depth + 1, maxDepth) + ", "
+                    + describeAst((DensityFunction) invokeNoArg(df, "argument2"), depth + 1, maxDepth) + ")";
+        }
+        if (cn.equals("RangeChoice")) {
+            return "RangeChoice(in=" + describeAst((DensityFunction) invokeNoArg(df, "input"), depth + 1, maxDepth)
+                    + ", [" + invokeNoArg(df, "minInclusive") + ".." + invokeNoArg(df, "maxExclusive") + "]"
+                    + ", inR=" + describeAst((DensityFunction) invokeNoArg(df, "whenInRange"), depth + 1, maxDepth)
+                    + ", outR=" + describeAst((DensityFunction) invokeNoArg(df, "whenOutOfRange"), depth + 1, maxDepth) + ")";
+        }
+        if (cn.equals("Mapped")) {
+            return "Mapped(" + invokeNoArg(df, "type") + ", "
+                    + describeAst((DensityFunction) invokeNoArg(df, "input"), depth + 1, maxDepth) + ")";
+        }
+        if (cn.equals("MulOrAdd")) {
+            return "MulOrAdd(" + invokeNoArg(df, "specificType") + " " + invokeNoArg(df, "argument") + ", "
+                    + describeAst((DensityFunction) invokeNoArg(df, "input"), depth + 1, maxDepth) + ")";
+        }
+        if (cn.equals("Clamp")) {
+            return "Clamp(" + describeAst((DensityFunction) invokeNoArg(df, "input"), depth + 1, maxDepth) + ")";
+        }
+        return cn;
     }
 
     private int registerNoise(Object nn) {
