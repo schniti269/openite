@@ -169,6 +169,9 @@ public final class IrisDhPipelineBridge {
     }
 
     public static float getNearPlane() {
+        if (isClinicalClipActive()) {
+            return 4.0f;
+        }
         var cfg = LodSeedGenClient.getConfig();
         int rSim = (cfg != null) ? cfg.rSimChunks : 12;
         return Math.max(16.0f, rSim * 4.0f);
@@ -498,6 +501,10 @@ public final class IrisDhPipelineBridge {
             GL46.glBindBufferBase(GL46.GL_SHADER_STORAGE_BUFFER, 2, quadAlloc.getPageTableSsboId());
             GL46.glBindBufferBase(GL46.GL_SHADER_STORAGE_BUFFER, 3, bakery.getMaterialPaletteSsboId());
             GL46.glBindBufferBase(GL46.GL_SHADER_STORAGE_BUFFER, 4, bakery.getMaterialUvSsboId());
+            int biomeLutSsbo = LodSeedGenClient.getBiomeLutSsboId();
+            if (biomeLutSsbo != 0) {
+                GL46.glBindBufferBase(GL46.GL_SHADER_STORAGE_BUFFER, 6, biomeLutSsbo);
+            }
 
             int atlasId = bakery.getBlockAtlasGlId();
             if (atlasId == 0) {
@@ -808,6 +815,13 @@ public final class IrisDhPipelineBridge {
                     vec3(0.314, 0.478, 0.196)  // 8: Dark Forest #507A32
                 );
                 layout(std430, binding = 4) readonly buffer LodMatUvTable { vec4 lodMatUvs[]; };
+                layout(std430, binding = 6) readonly buffer LodBiomePaletteBuf {
+                    uvec4 lodBiomeHeader;
+                    uvec4 lodBiomeEntries[256];
+                };
+                vec3 unpackBiomeRgb(uint rgb) {
+                    return vec3(float((rgb >> 16u) & 255u), float((rgb >> 8u) & 255u), float(rgb & 255u)) * (1.0 / 255.0);
+                }
                 uniform sampler2D uLodBlockAtlas;
                 uniform vec3 uLodCameraPos;
                 uniform int uLodDebugHighlight;
@@ -941,7 +955,12 @@ public final class IrisDhPipelineBridge {
                             } else if (isClutter) {
                                 discard;
                             }
-                            vec3 biomeGrass = LOD_BIOME_GRASS[min(vLodBiomeId, 8u)];
+                            vec3 biomeGrass = (lodBiomeHeader.x != 0u)
+                                    ? unpackBiomeRgb(lodBiomeEntries[min(vLodBiomeId, 255u)].x)
+                                    : LOD_BIOME_GRASS[min(vLodBiomeId, 8u)];
+                            vec3 biomeFoliage = (lodBiomeHeader.x != 0u)
+                                    ? unpackBiomeRgb(lodBiomeEntries[min(vLodBiomeId, 255u)].y)
+                                    : (biomeGrass * 0.84);
                             if (vLodMatId == 25u) {
                                 adjusted_color = clamp(texRgb * biomeGrass * 0.94, 0.0, 1.0);
                             } else if (vLodMatId == 26u || vLodMatId == 27u || vLodMatId == 28u) {
@@ -963,7 +982,7 @@ public final class IrisDhPipelineBridge {
                                 adjusted_color = clamp(texRgb * vec3(0.92, 0.95, 0.98), 0.0, 1.0);
                             } else if (vLodMatId == 16u || vLodMatId == 17u || vLodMatId == 18u) {
                                 vec3 leafTint = (vLodMatId == 17u) ? vec3(0.38, 0.60, 0.38)
-                                              : ((vLodMatId == 18u) ? vec3(0.48, 0.62, 0.32) : biomeGrass * 0.84);
+                                              : ((vLodMatId == 18u) ? vec3(0.48, 0.62, 0.32) : biomeFoliage);
                                 adjusted_color = clamp(texRgb * leafTint * 0.96, 0.0, 1.0);
                             } else if (vLodMatId == 24u) {
                                 adjusted_color = clamp(texRgb * vec3(0.32, 0.56, 0.28), 0.0, 1.0);

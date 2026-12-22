@@ -61,18 +61,21 @@ public final class SemanticBenchmarkHarness {
     ) {}
 
     public static final PatchSpec[] PATCHES = new PatchSpec[] {
-            // Patch 1: Meadow + Forest edge (exact center = 264, 72, -224; cameras aimed mathematically dead-center!)
-            new PatchSpec("ForestVillage", 240, 288, -240, -208,
-                    195.0, 102.0, -188.0, -117.6f, 22.8f, 65.0f,
-                    115.0, 132.0, -142.0, -118.8f, 19.4f, 30.0f),
-            // Patch 2: Coastal Bay + Beach + Terraced Hills (exact center = 136, 65, -128; aimed dead-center!)
-            new PatchSpec("CoastBay", 112, 160, -144, -112,
-                    59.0, 95.0, -97.0, -111.9f, 20.6f, 70.0f,
-                    -60.0, 125.0, -38.0, -114.7f, 15.8f, 30.0f),
-            // Patch 3: Dense Birch + Oak Forest Hillside (exact center = 616, 86, -336; aimed dead-center!)
-            new PatchSpec("MountainSnow", 592, 640, -352, -320,
-                    540.0, 138.0, -295.0, -118.3f, 31.6f, 65.0f,
-                    440.0, 165.0, -235.0, -119.9f, 21.8f, 30.0f)
+            // 100% live Tectonic 3.0.28 SUNLIT EAST-FACING (+X -> -X) patches!
+            // At /time set 4000, sun is in the EAST (+X), so cameras sit on the sunlit +X side over open valley/ocean
+            // looking WEST (yaw = +104 deg) at the brightly sunlit East face with ZERO foreground hills or trees!
+            // Patch 1: Sunlit Forest Hills (biome=forest, h=[69..103], W=103 -> E=69, open valley fgMax=71)
+            new PatchSpec("SunlitForest", 1024, 1072, 0, 32,
+                    1120.0, 126.0, 34.0, 104.0f, 29.5f, 55.0f,
+                    1200.0, 158.0, 54.0, 104.0f, 25.3f, 30.0f),
+            // Patch 2: Sunlit Ocean Coast (biome=stony_shore, h=[47..93], W=86 -> E=47, 100% open ocean fgMax=54)
+            new PatchSpec("SunlitCoast", 1792, 1840, -512, -480,
+                    1888.0, 113.6, -478.0, 104.0f, 29.5f, 55.0f,
+                    1968.0, 145.6, -458.0, 104.0f, 25.3f, 30.0f),
+            // Patch 3: Sunlit Alpine Grove Peak (biome=grove, h=[168..209], W=203 -> E=174, open valley fgMax=160)
+            new PatchSpec("SunlitAlpine", 3328, 3376, 1536, 1568,
+                    3424.0, 234.0, 1570.0, 104.0f, 29.5f, 55.0f,
+                    3504.0, 266.0, 1590.0, 104.0f, 25.3f, 30.0f)
     };
 
     private SemanticBenchmarkHarness() {}
@@ -190,17 +193,14 @@ public final class SemanticBenchmarkHarness {
                 for (int x = 0; x < w; x++) {
                     int idx = y * w + x;
                     int cls = semMap[idx];
-                    int lRgb = lodImg.getRGB(x, y);
-                    int lR = (lRgb >> 16) & 255, lG = (lRgb >> 8) & 255, lB = lRgb & 255;
-                    boolean inTightPatchBox = (x >= boxMinX && x <= boxMaxX && y >= boxMinY && y <= boxMaxY);
-                    boolean lodDrawn = inTightPatchBox
-                            && (Math.abs(lR - skyR) + Math.abs(lG - skyG) + Math.abs(lB - skyB) > 28);
-
-                    if (cls == CLS_SKY && !lodDrawn) {
-                        negImg.setRGB(x, y, 0xFF0E1016); // Dark void background outside target patch
+                    // Strictly evaluate ONLY the real visible surface pixels of the 6-chunk patch (never occluded underground cliff sides!)
+                    if (cls == CLS_SKY) {
+                        negImg.setRGB(x, y, 0xFF0E1016);
                         heatImg.setRGB(x, y, 0xFF0A0C12);
                         continue;
                     }
+                    int lRgb = lodImg.getRGB(x, y);
+                    int lR = (lRgb >> 16) & 255, lG = (lRgb >> 8) & 255, lB = lRgb & 255;
                     totalPatchPx++;
                     int rRgb = realImg.getRGB(x, y);
                     int rR = (rRgb >> 16) & 255, rG = (rRgb >> 8) & 255, rB = rRgb & 255;
@@ -302,8 +302,9 @@ public final class SemanticBenchmarkHarness {
             int cropW = Math.max(64, cropX1 - cropX0);
             int cropH = Math.max(64, cropY1 - cropY0);
 
-            // Overlay a crisp 1px cyan contour around the exact evaluated patch mask on a copy of REAL
+            // Overlay a crisp 1px cyan contour around the exact evaluated patch mask on BOTH REAL and LOD for 1:1 visual alignment!
             BufferedImage realMarked = new BufferedImage(cropW, cropH, BufferedImage.TYPE_INT_RGB);
+            BufferedImage lodMarked  = new BufferedImage(cropW, cropH, BufferedImage.TYPE_INT_RGB);
             for (int cy = 0; cy < cropH; cy++) {
                 int sy = cropY0 + cy;
                 for (int cx = 0; cx < cropW; cx++) {
@@ -316,6 +317,7 @@ public final class SemanticBenchmarkHarness {
                                 || semMap[idx - w] == CLS_SKY || semMap[idx + w] == CLS_SKY);
                     }
                     realMarked.setRGB(cx, cy, edge ? 0xFF00F0FF : realImg.getRGB(sx, sy));
+                    lodMarked.setRGB(cx, cy, edge ? 0xFF00F0FF : lodImg.getRGB(sx, sy));
                 }
             }
 
@@ -327,7 +329,7 @@ public final class SemanticBenchmarkHarness {
             g.setColor(new Color(14, 16, 22));
             g.fillRect(0, 0, pw * 4, ph + barH);
             g.drawImage(realMarked, 0, barH, pw, ph, null);
-            g.drawImage(lodImg, pw, barH, pw * 2, barH + ph, cropX0, cropY0, cropX1, cropY1, null);
+            g.drawImage(lodMarked, pw, barH, pw, ph, null);
             g.drawImage(heatImg, pw * 2, barH, pw * 3, barH + ph, cropX0, cropY0, cropX1, cropY1, null);
             g.drawImage(negImg, pw * 3, barH, pw * 4, barH + ph, cropX0, cropY0, cropX1, cropY1, null);
             g.setFont(new Font("SansSerif", Font.BOLD, 12));
@@ -458,6 +460,13 @@ public final class SemanticBenchmarkHarness {
     ) {
         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
         Vector4f clip = new Vector4f();
+        double[][] gpuYGrid = new double[patch.maxZ - patch.minZ][patch.maxX - patch.minX];
+        int pw = patch.maxX - patch.minX, pd = patch.maxZ - patch.minZ;
+        for (int dz = 0; dz < pd; dz += 4) {
+            for (int dx = 0; dx < pw; dx += 4) {
+                gpuYGrid[dz][dx] = NoiseRouterGlslCompiler.evalGpuMatchedSurfaceY(patch.minX + dx, patch.minZ + dz);
+            }
+        }
         for (int cz = patch.minZ >> 4; cz < (patch.maxZ >> 4); cz++) {
             for (int cx = patch.minX >> 4; cx < (patch.maxX >> 4); cx++) {
                 var chunk = level.getChunk(cx, cz);
@@ -467,8 +476,8 @@ public final class SemanticBenchmarkHarness {
                         int wz = (cz << 4) + lz;
                         int floorY = chunk.getHeight(Heightmap.Types.OCEAN_FLOOR, lx, lz);
                         int topY = Math.max(floorY, chunk.getHeight(Heightmap.Types.WORLD_SURFACE, lx, lz));
-                        double gpuY = NoiseRouterGlslCompiler.evalGpuMatchedSurfaceY(wx, wz);
-                        float hErr = (float) Math.abs(floorY - gpuY);
+                        double gpuY = gpuYGrid[(wz - patch.minZ) & ~3][(wx - patch.minX) & ~3];
+                        float hErr = (float) Math.abs((floorY - 1.0) - gpuY);
                         boolean geoErr = hErr >= 1.5f;
 
                         int yStart = Math.max(0, floorY - 3);

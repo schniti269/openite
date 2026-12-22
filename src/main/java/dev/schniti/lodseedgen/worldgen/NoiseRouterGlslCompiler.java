@@ -40,6 +40,7 @@ public final class NoiseRouterGlslCompiler {
     ) {}
 
     private final List<Object> noises = new ArrayList<>();
+    private final List<BlendedNoise> blendedNoises = new ArrayList<>();
     private final Map<Object, Integer> noiseIndexMap = new IdentityHashMap<>();
     private final Map<Object, Boolean> yDepCache = new IdentityHashMap<>();
     // Maps Y-independent DAG objects -> SSA local variable name (e.g. "v_42") inside evalCompiledColumn()
@@ -88,6 +89,9 @@ public final class NoiseRouterGlslCompiler {
         DensityFunction pslDf   = c.unwrapTransparent(router.preliminarySurfaceLevel());
         DensityFunction tempDf  = c.unwrapTransparent(router.temperature());
         DensityFunction vegDf   = c.unwrapTransparent(router.vegetation());
+        DensityFunction contDf  = c.unwrapTransparent(router.continents());
+        DensityFunction erosDf  = c.unwrapTransparent(router.erosion());
+        DensityFunction ridgeDf = c.unwrapTransparent(router.ridges());
 
         // Auto-calibrate calibratedBias directly against ACTUAL generated LevelChunk OCEAN_FLOOR heights
         // around spawn (100% mod-agnostic: captures any NoiseChunk/Tectonic/SurfaceRule offset that
@@ -109,10 +113,7 @@ public final class NoiseRouterGlslCompiler {
                 double gpuZero = (pslInnerDens != null)
                         ? evalContinuousZero(pslInnerDens, cx, cz)
                         : psl.compute(new DensityFunction.SinglePointContext(cx, 0, cz));
-                var loaded = level.getChunkSource().getChunkNow(cx >> 4, cz >> 4);
-                int realY = (loaded != null)
-                        ? loaded.getHeight(Heightmap.Types.OCEAN_FLOOR, cx & 15, cz & 15)
-                        : (gen.getBaseHeight(cx, cz, Heightmap.Types.OCEAN_FLOOR_WG, level, rs) + 3);
+                int realY = gen.getBaseHeight(cx, cz, Heightmap.Types.OCEAN_FLOOR_WG, level, rs) - 1;
                 double d = realY - gpuZero;
                 if (d >= -4.0 && d <= 26.0) deltas.add(d);
             }
@@ -125,9 +126,68 @@ public final class NoiseRouterGlslCompiler {
         lastCalibratedBias = calibratedBias;
         lastPslInnerDens = pslInnerDens;
 
-        String tempVar = c.compile2D(tempDf);
-        String vegVar  = c.compile2D(vegDf);
-        String surfVar = c.compile2D(pslDf);
+        String tempVar  = c.compile2D(tempDf);
+        String vegVar   = c.compile2D(vegDf);
+        String contVar  = c.compile2D(contDf);
+        String erosVar  = c.compile2D(erosDf);
+        String ridgeVar = c.compile2D(ridgeDf);
+        String surfVar  = c.compile2D(pslDf);
+
+        // Use FULL router.finalDensity() directly! A top-down surface scan naturally hits the exact true
+        // surface (including Tectonic mountain erosion, rivers, cliffs, and cave mouths) without stripping
+        // any modded terrain shaping branches!
+        DensityFunction caveFreeDf = c.unwrapTransparent(router.finalDensity());
+        double pslMae = 0.0, exactMae = 999.0, exactBias = 0.0;
+        boolean useExact3d = false;
+        if (caveFreeDf != null) {
+            List<Double> exactDeltas = new ArrayList<>(25);
+            double sumPslErr = 0.0, sumExactErr = 0.0;
+            int cnt = 0;
+            int[] testCoords = new int[50];
+            int[] testRealY = new int[25];
+            double[] testExactZ = new double[25];
+            for (int gz = -2; gz <= 2; gz++) {
+                for (int gx = -2; gx <= 2; gx++) {
+                    int cx = gx * 64 + 64;
+                    int cz = gz * 64 - 128;
+                    int realY = gen.getBaseHeight(cx, cz, Heightmap.Types.OCEAN_FLOOR_WG, level, rs) - 1;
+                    double ez = evalContinuousZero(caveFreeDf, cx, cz);
+                    double pz = (pslInnerDens != null)
+                            ? evalContinuousZero(pslInnerDens, cx, cz)
+                            : psl.compute(new DensityFunction.SinglePointContext(cx, 0, cz));
+                    testCoords[cnt * 2] = cx;
+                    testCoords[cnt * 2 + 1] = cz;
+                    testRealY[cnt] = realY;
+                    testExactZ[cnt] = ez;
+                    double ed = realY - ez;
+                    if (ed >= -12.0 && ed <= 16.0) exactDeltas.add(ed);
+                    sumPslErr += Math.abs((pz + calibratedBias) - realY);
+                    cnt++;
+                }
+            }
+            // Exact 3D finalDensity == 0.0 zero-crossing needs ZERO arbitrary bias (eliminates +2..+6 blk float!)
+            exactBias = 0.0;
+            for (int i = 0; i < cnt; i++) {
+                sumExactErr += Math.abs((testExactZ[i] + exactBias) - testRealY[i]);
+            }
+            pslMae = sumPslErr / Math.max(1, cnt);
+            exactMae = sumExactErr / Math.max(1, cnt);
+            useExact3d = (exactMae < pslMae + 0.5);
+            LodSeedGenClient.LOGGER.info(
+                    "[lodseedgen-3d] 3D Surface Auto-Selection: pslMAE={} blk vs caveFreeFinalDensityMAE={} blk (exactBias={}{}, enabled={})",
+                    String.format("%.2f", pslMae), String.format("%.2f", exactMae),
+                    exactBias >= 0 ? "+" : "", String.format("%.1f", exactBias), useExact3d);
+        }
+
+        String exactDensVar = null;
+        String exact3dBody = null;
+        if (useExact3d && caveFreeDf != null) {
+            c.hoist2DSubtrees(caveFreeDf);
+            exactDensVar = c.compile3DSsa(caveFreeDf, "_y");
+            exact3dBody = c.ssa3dBody.toString();
+            lastPslInnerDens = caveFreeDf;
+            lastCalibratedBias = exactBias;
+        }
 
         StringBuilder out = new StringBuilder();
         out.append("#define HAS_COMPILED_NOISE_ROUTER 1\n");
@@ -139,16 +199,68 @@ public final class NoiseRouterGlslCompiler {
         out.append("    outTemp     = ").append(tempVar).append(";\n");
         out.append("    outHumidity = ").append(vegVar).append(";\n");
         out.append("}\n");
+        out.append("#define HAS_CLIMATE_5D 1\n");
+        out.append("void evalCompiledColumnClimate(vec2 xz, out float outSurfaceY, out float outTemp, out float outHumidity, out float outCont, out float outEros, out float outWeird) {\n");
+        out.append("    vec3 p = vec3(xz.x, 0.0, xz.y);\n");
+        out.append(c.ssa2dBody);
+        out.append("    outSurfaceY = ").append(surfVar).append(" + ").append(fmt(calibratedBias)).append(";\n");
+        out.append("    outTemp     = ").append(tempVar).append(";\n");
+        out.append("    outHumidity = ").append(vegVar).append(";\n");
+        out.append("    outCont     = ").append(contVar).append(";\n");
+        out.append("    outEros     = ").append(erosVar).append(";\n");
+        out.append("    outWeird    = ").append(ridgeVar).append(";\n");
+        out.append("}\n");
 
-        // Exact sightline probe (along yaw=-115 deg from (59,-97) -> +X, -Z) comparing psl vs real ChunkGenerator.getBaseHeight!
-        int[] px = {120, 180, 240, 350, 500, 800};
-        int[] pz = {-125, -155, -180, -230, -300, -450};
+        if (useExact3d && exactDensVar != null && exact3dBody != null) {
+            out.append("#define HAS_EXACT_3D_SURFACE 1\n");
+            out.append("void evalCompiledColumnExact(vec2 xz, out float outSurfaceY, out float outTemp, out float outHumidity, out float outCont, out float outEros, out float outWeird) {\n");
+            out.append("    vec3 p = vec3(xz.x, 0.0, xz.y);\n");
+            out.append(c.ssa2dBody);
+            out.append("    float _pslEst = ").append(surfVar).append(" + ").append(fmt(calibratedBias)).append(";\n");
+            out.append("    float _resY = _pslEst;\n");
+            out.append("    {\n");
+            out.append("        int _hi = clamp(int(floor(_pslEst / 4.0)) * 4 + 32, -16, 256);\n");
+            out.append("        int _lo = max(_hi - 68, -32);\n");
+            out.append("        float _prevD = -1.0;\n");
+            out.append("        bool _hadAir = false;\n");
+            out.append("        for (int _yi = _hi; _yi >= _lo; _yi -= 4) {\n");
+            out.append("            float _y = float(_yi);\n");
+            out.append(exact3dBody);
+            out.append("            float _curD = ").append(exactDensVar).append(";\n");
+            out.append("            if (_curD > 0.0) {\n");
+            out.append("                if (_hadAir) {\n");
+            out.append("                    float _t = clamp(_curD / max(_curD - _prevD, 1e-5), 0.0, 1.0);\n");
+            out.append("                    _resY = _y + _t * 4.0 + ").append(fmt(exactBias)).append(";\n");
+            out.append("                } else {\n");
+            out.append("                    _resY = _y + ").append(fmt(exactBias)).append(";\n");
+            out.append("                }\n");
+            out.append("                break;\n");
+            out.append("            }\n");
+            out.append("            _prevD = _curD;\n");
+            out.append("            _hadAir = true;\n");
+            out.append("        }\n");
+            out.append("    }\n");
+            out.append("    outSurfaceY = _resY;\n");
+            out.append("    outTemp     = ").append(tempVar).append(";\n");
+            out.append("    outHumidity = ").append(vegVar).append(";\n");
+            out.append("    outCont     = ").append(contVar).append(";\n");
+            out.append("    outEros     = ").append(erosVar).append(";\n");
+            out.append("    outWeird    = ").append(ridgeVar).append(";\n");
+            out.append("}\n");
+        }
+
+        // Exact sightline probe comparing psl, caveFree, rawFinalDensity, and real ChunkGenerator.getBaseHeight!
+        int[] px = {244, 264, 284, 116, 136, 156, 596, 616, 636};
+        int[] pz = {-224, -224, -224, -128, -128, -128, -336, -336, -336};
         StringBuilder probe = new StringBuilder();
         for (int i = 0; i < px.length; i++) {
             int pslY = (int) psl.compute(new DensityFunction.SinglePointContext(px[i], 0, pz[i]));
             int bhY = gen.getBaseHeight(px[i], pz[i], Heightmap.Types.OCEAN_FLOOR_WG, level, rs);
+            int fdY = (int) Math.round(evalContinuousZero(router.finalDensity(), px[i], pz[i]));
+            int cfY = (caveFreeDf != null) ? (int) Math.round(evalContinuousZero(caveFreeDf, px[i], pz[i])) : -99;
             if (i > 0) probe.append(", ");
-            probe.append("(").append(px[i]).append(",").append(pz[i]).append("):psl=").append(pslY).append("/bh=").append(bhY);
+            probe.append("(").append(px[i]).append(",").append(pz[i]).append("):bh=").append(bhY)
+                    .append("/fd=").append(fdY).append("/cf=").append(cfY).append("/psl=").append(pslY);
         }
         // Also dump top-level structure of router.finalDensity() so we know exact surface vs cave branches
         DensityFunction fd = c.unwrapTransparent(router.finalDensity());
@@ -174,6 +286,17 @@ public final class NoiseRouterGlslCompiler {
                 double err = Math.abs(cpuVal - extVal);
                 if (err > maxNoiseErr) { maxNoiseErr = err; worstNoiseIdx = ni; }
             }
+        }
+        double maxBlendedErr = 0.0;
+        for (BlendedNoise bn : c.blendedNoises) {
+            double cpuVal = bn.compute(new DensityFunction.SinglePointContext(180, 68, -155));
+            double extVal = GpuWorldNoiseExtractor.verifyBlendedNoiseCpu(bn, 180.0, 68.0, -155.0);
+            double err = Math.abs(cpuVal - extVal);
+            if (err > maxBlendedErr || Double.isNaN(extVal)) maxBlendedErr = err;
+        }
+        if (!c.blendedNoises.isEmpty()) {
+            LodSeedGenClient.LOGGER.info("[lodseedgen-3d] Verified {} BlendedNoise node(s) on CPU: maxBlendedErr={}",
+                    c.blendedNoises.size(), String.format("%.6f", maxBlendedErr));
         }
 
         // Numerical Subsampling & Interpolation Quality Benchmark (64-point grid vs real MC OCEAN_FLOOR_WG + Vegetation):
@@ -220,6 +343,23 @@ public final class NoiseRouterGlslCompiler {
                 "Compiled live NoiseRouter SSA -> GLSL 460 ({} SSA locals, {} noises, densityThresh={}, calibratedBias=+{}, maxNoiseErr={} @ch{}, {} fallback {}, sightlineProbes=[{}])",
                 c.varCounter, c.noises.size(), String.format("%.4f", calibratedThresh), String.format("%.1f", calibratedBias), String.format("%.6f", maxNoiseErr), worstNoiseIdx, c.unsupportedCount, c.unsupportedNames, probe);
         return new CompiledRouter(out.toString(), c.noises, seaLevel, c.varCounter, c.unsupportedCount);
+    }
+
+    private DensityFunction extractCaveFreeSurface(DensityFunction fd) {
+        if (fd == null) return null;
+        fd = unwrapTransparent(fd);
+        String cn = fd.getClass().getSimpleName();
+        // Standard Vanilla/Tectonic finalDensity: Ap2(ADD, Ap2(MIN, Mapped(SQUEEZE, ...), caves), noodle/river)
+        // Find the Mapped(SQUEEZE, ...) surface terrain branch (strips 3D cave/noodle carvers!)
+        if (cn.equals("Mapped") && "SQUEEZE".equals(String.valueOf(invokeNoArg(fd, "type")))) {
+            return fd;
+        }
+        if (cn.equals("Ap2")) {
+            DensityFunction a1 = extractCaveFreeSurface((DensityFunction) invokeNoArg(fd, "argument1"));
+            if (a1 != null) return a1;
+            return extractCaveFreeSurface((DensityFunction) invokeNoArg(fd, "argument2"));
+        }
+        return null;
     }
 
     private String describeAst(DensityFunction df, int depth, int maxDepth) {
@@ -284,6 +424,14 @@ public final class NoiseRouterGlslCompiler {
             }
         } else if (obj instanceof DensityFunction df) {
             String cn = df.getClass().getSimpleName();
+            if (cn.equals("Marker")) {
+                String mt = String.valueOf(invokeNoArg(df, "type"));
+                if ("FlatCache".equalsIgnoreCase(mt) || "FLAT_CACHE".equalsIgnoreCase(mt)
+                        || "Cache2D".equalsIgnoreCase(mt) || "CACHE_2D".equalsIgnoreCase(mt)) {
+                    yDepCache.put(obj, Boolean.FALSE);
+                    return false;
+                }
+            }
             switch (cn) {
                 case "Constant", "BlendAlpha", "BlendOffset", "BeardifierMarker", "ShiftA", "ShiftB" -> dep = false;
                 case "YClampedGradient", "Shift", "BlendedNoise" -> dep = true;
@@ -304,6 +452,14 @@ public final class NoiseRouterGlslCompiler {
                 case "RangeChoice" -> dep = isYDependent(invokeNoArg(df, "input"))
                         || isYDependent(invokeNoArg(df, "whenInRange"))
                         || isYDependent(invokeNoArg(df, "whenOutOfRange"));
+                case "IntervalSelect" -> {
+                    dep = isYDependent(invokeNoArg(df, "input"));
+                    if (!dep && invokeNoArg(df, "functions") instanceof List<?> fns) {
+                        for (Object fn : fns) {
+                            if (isYDependent(fn)) { dep = true; break; }
+                        }
+                    }
+                }
                 case "Spline" -> dep = isYDependent(invokeNoArg(df, "spline"));
                 default -> dep = false;
             }
@@ -450,6 +606,14 @@ public final class NoiseRouterGlslCompiler {
                 hoist2DSubtrees((DensityFunction) invokeNoArg(df, "whenInRange"));
                 hoist2DSubtrees((DensityFunction) invokeNoArg(df, "whenOutOfRange"));
             }
+            case "IntervalSelect" -> {
+                hoist2DSubtrees((DensityFunction) invokeNoArg(df, "input"));
+                if (invokeNoArg(df, "functions") instanceof List<?> fns) {
+                    for (Object fn : fns) {
+                        if (fn instanceof DensityFunction fdf) hoist2DSubtrees(fdf);
+                    }
+                }
+            }
             case "ShiftedNoise" -> {
                 hoist2DSubtrees((DensityFunction) invokeNoArg(df, "shiftX"));
                 hoist2DSubtrees((DensityFunction) invokeNoArg(df, "shiftY"));
@@ -494,6 +658,18 @@ public final class NoiseRouterGlslCompiler {
 
         String cn = df.getClass().getSimpleName();
         String expr;
+        if (cn.equals("Marker")) {
+            String mt = String.valueOf(invokeNoArg(df, "type"));
+            if ("FlatCache".equalsIgnoreCase(mt) || "FLAT_CACHE".equalsIgnoreCase(mt)
+                    || "Cache2D".equalsIgnoreCase(mt) || "CACHE_2D".equalsIgnoreCase(mt)) {
+                DensityFunction wrapped = (DensityFunction) invokeNoArg(df, "wrapped");
+                if (isYDependent(wrapped)) {
+                    LodSeedGenClient.LOGGER.info("[lodseedgen-3d] Found Y-dependent node inside Marker({}) -> forcing 2D y=0.0: {}",
+                            mt, describeAst(wrapped, 0, 2));
+                }
+                return compile2D(wrapped);
+            }
+        }
         if (cn.equals("YClampedGradient")) {
             int fromY = ((Number) invokeNoArg(df, "fromY")).intValue();
             int toY = ((Number) invokeNoArg(df, "toY")).intValue();
@@ -501,7 +677,8 @@ public final class NoiseRouterGlslCompiler {
             double toV = ((Number) invokeNoArg(df, "toValue")).doubleValue();
             float invSpan = (toY == fromY) ? 0.0f : (1.0f / (float) (toY - fromY));
             expr = "mix(" + fmt(fromV) + ", " + fmt(toV) + ", clamp((" + yVar + " - " + fmt(fromY) + ") * " + fmt(invSpan) + ", 0.0, 1.0))";
-        } else if (cn.equals("BlendedNoise") && df instanceof BlendedNoise) {
+        } else if (cn.equals("BlendedNoise") && df instanceof BlendedNoise bn) {
+            blendedNoises.add(bn);
             PerlinNoise minP = (PerlinNoise) invokeNoArg(df, "minLimitNoise");
             PerlinNoise maxP = (PerlinNoise) invokeNoArg(df, "maxLimitNoise");
             PerlinNoise mainP = (PerlinNoise) invokeNoArg(df, "mainNoise");
@@ -509,11 +686,12 @@ public final class NoiseRouterGlslCompiler {
             double yM = ((Number) invokeNoArg(df, "yMultiplier")).doubleValue();
             double xzF = ((Number) invokeNoArg(df, "xzFactor")).doubleValue();
             double yF = ((Number) invokeNoArg(df, "yFactor")).doubleValue();
+            double smearM = ((Number) invokeNoArg(df, "smearScaleMultiplier")).doubleValue();
             int minCh = registerNoise(new GpuWorldNoiseExtractor.BlendedPerlinSpec(minP, 16, 65536.0));
             int maxCh = registerNoise(new GpuWorldNoiseExtractor.BlendedPerlinSpec(maxP, 16, 65536.0));
             int mainCh = registerNoise(new GpuWorldNoiseExtractor.BlendedPerlinSpec(mainP, 8, 20.0));
             expr = "lodBlendedNoise(" + minCh + ", " + maxCh + ", " + mainCh + ", vec3(p.x, " + yVar + ", p.z), "
-                    + fmt(xzM) + ", " + fmt(yM) + ", " + fmt(xzF) + ", " + fmt(yF) + ")";
+                    + fmt(xzM) + ", " + fmt(yM) + ", " + fmt(xzF) + ", " + fmt(yF) + ", " + fmt(smearM) + ")";
         } else if (cn.equals("Noise")) {
             NormalNoise nn = extractNoiseFromHolder(invokeNoArg(df, "noise"));
             double xz = ((Number) invokeNoArg(df, "xzScale")).doubleValue();
@@ -565,6 +743,22 @@ public final class NoiseRouterGlslCompiler {
             String inR = compile3DNode((DensityFunction) invokeNoArg(df, "whenInRange"), yVar);
             String outR = compile3DNode((DensityFunction) invokeNoArg(df, "whenOutOfRange"), yVar);
             expr = "((" + inE + " >= " + fmt(minInc) + " && " + inE + " < " + fmt(maxExc) + ") ? " + inR + " : " + outR + ")";
+        } else if (cn.equals("IntervalSelect")) {
+            String inE = compile3DNode((DensityFunction) invokeNoArg(df, "input"), yVar);
+            @SuppressWarnings("unchecked")
+            List<Double> thresh = (List<Double>) invokeNoArg(df, "thresholds");
+            @SuppressWarnings("unchecked")
+            List<DensityFunction> fns = (List<DensityFunction>) invokeNoArg(df, "functions");
+            if (thresh != null && fns != null && fns.size() == thresh.size() + 1) {
+                String res = compile3DNode(fns.get(thresh.size()), yVar);
+                for (int i = thresh.size() - 1; i >= 0; i--) {
+                    String fi = compile3DNode(fns.get(i), yVar);
+                    res = "((" + inE + " < " + fmt(thresh.get(i)) + ") ? " + fi + " : " + res + ")";
+                }
+                expr = res;
+            } else {
+                expr = "0.0";
+            }
         } else if (cn.equals("Spline")) {
             Object splineObj = invokeNoArg(df, "spline");
             if (splineObj instanceof CubicSpline<?> spline) {
@@ -650,6 +844,18 @@ public final class NoiseRouterGlslCompiler {
             return compile2D(df);
         }
         String cn = df.getClass().getSimpleName();
+        if (cn.equals("Marker")) {
+            String mt = String.valueOf(invokeNoArg(df, "type"));
+            if ("FlatCache".equalsIgnoreCase(mt) || "FLAT_CACHE".equalsIgnoreCase(mt)
+                    || "Cache2D".equalsIgnoreCase(mt) || "CACHE_2D".equalsIgnoreCase(mt)) {
+                DensityFunction wrapped = (DensityFunction) invokeNoArg(df, "wrapped");
+                if (isYDependent(wrapped)) {
+                    LodSeedGenClient.LOGGER.info("[lodseedgen-3d] Found Y-dependent node inside Marker({}) -> forcing 2D y=0.0: {}",
+                            mt, describeAst(wrapped, 0, 2));
+                }
+                return compile2D(wrapped);
+            }
+        }
         if (cn.equals("YClampedGradient")) {
             int fromY = ((Number) invokeNoArg(df, "fromY")).intValue();
             int toY = ((Number) invokeNoArg(df, "toY")).intValue();
@@ -720,12 +926,41 @@ public final class NoiseRouterGlslCompiler {
             String outR = emitInlineYExpr((DensityFunction) invokeNoArg(df, "whenOutOfRange"), yVar);
             return "((" + inE + " >= " + fmt(minInc) + " && " + inE + " < " + fmt(maxExc) + ") ? " + inR + " : " + outR + ")";
         }
+        if (cn.equals("IntervalSelect")) {
+            String inE = emitInlineYExpr((DensityFunction) invokeNoArg(df, "input"), yVar);
+            @SuppressWarnings("unchecked")
+            List<Double> thresh = (List<Double>) invokeNoArg(df, "thresholds");
+            @SuppressWarnings("unchecked")
+            List<DensityFunction> fns = (List<DensityFunction>) invokeNoArg(df, "functions");
+            if (thresh != null && fns != null && fns.size() == thresh.size() + 1) {
+                String res = emitInlineYExpr(fns.get(thresh.size()), yVar);
+                for (int i = thresh.size() - 1; i >= 0; i--) {
+                    String fi = emitInlineYExpr(fns.get(i), yVar);
+                    res = "((" + inE + " < " + fmt(thresh.get(i)) + ") ? " + fi + " : " + res + ")";
+                }
+                return res;
+            }
+            return "0.0";
+        }
         unsupportedCount++;
+        if (unsupportedNames.size() < 12 && !unsupportedNames.contains("Y:" + cn)) unsupportedNames.add("Y:" + cn);
         return "0.0";
     }
 
     private String build2DExpr(DensityFunction df) {
         String cn = df.getClass().getSimpleName();
+        if (cn.equals("Marker")) {
+            String mt = String.valueOf(invokeNoArg(df, "type"));
+            if ("FlatCache".equalsIgnoreCase(mt) || "FLAT_CACHE".equalsIgnoreCase(mt)
+                    || "Cache2D".equalsIgnoreCase(mt) || "CACHE_2D".equalsIgnoreCase(mt)) {
+                DensityFunction wrapped = (DensityFunction) invokeNoArg(df, "wrapped");
+                if (isYDependent(wrapped)) {
+                    LodSeedGenClient.LOGGER.info("[lodseedgen-3d] Found Y-dependent node inside Marker({}) -> forcing 2D y=0.0: {}",
+                            mt, describeAst(wrapped, 0, 2));
+                }
+                return compile2D(wrapped);
+            }
+        }
         if (cn.equals("YClampedGradient")) {
             int fromY = ((Number) invokeNoArg(df, "fromY")).intValue();
             int toY = ((Number) invokeNoArg(df, "toY")).intValue();
@@ -808,6 +1043,22 @@ public final class NoiseRouterGlslCompiler {
             String outR = compile2D((DensityFunction) invokeNoArg(df, "whenOutOfRange"));
             return "((" + inV + " >= " + fmt(minInc) + " && " + inV + " < " + fmt(maxExc) + ") ? " + inR + " : " + outR + ")";
         }
+        if (cn.equals("IntervalSelect")) {
+            String inV = compile2D((DensityFunction) invokeNoArg(df, "input"));
+            @SuppressWarnings("unchecked")
+            List<Double> thresh = (List<Double>) invokeNoArg(df, "thresholds");
+            @SuppressWarnings("unchecked")
+            List<DensityFunction> fns = (List<DensityFunction>) invokeNoArg(df, "functions");
+            if (thresh != null && fns != null && fns.size() == thresh.size() + 1) {
+                String res = compile2D(fns.get(thresh.size()));
+                for (int i = thresh.size() - 1; i >= 0; i--) {
+                    String fi = compile2D(fns.get(i));
+                    res = "((" + inV + " < " + fmt(thresh.get(i)) + ") ? " + fi + " : " + res + ")";
+                }
+                return res;
+            }
+            return "0.0";
+        }
         if (cn.equals("Spline")) {
             Object splineObj = invokeNoArg(df, "spline");
             if (splineObj instanceof CubicSpline<?> spline) {
@@ -816,6 +1067,7 @@ public final class NoiseRouterGlslCompiler {
             return "0.0";
         }
         unsupportedCount++;
+        if (unsupportedNames.size() < 12 && !unsupportedNames.contains("2D:" + cn)) unsupportedNames.add("2D:" + cn);
         return "0.0";
     }
 
@@ -909,7 +1161,16 @@ public final class NoiseRouterGlslCompiler {
                 Object holder = invokeNoArg(df, "function");
                 Object val = (holder instanceof Holder<?> h) ? h.value() : invokeNoArg(holder, "value");
                 if (val instanceof DensityFunction inner && inner != df) { df = inner; continue; }
-            } else if (cn.equals("Marker") || cn.equals("BlendDensity") || cn.equals("NoiseChunk$FlatCache")
+            } else if (cn.equals("Marker")) {
+                // FlatCache & Cache2D MUST NOT be unwrapped transparently: NoiseChunk evaluates them once per (x,z) at y=0!
+                String mt = String.valueOf(invokeNoArg(df, "type"));
+                if ("FlatCache".equalsIgnoreCase(mt) || "FLAT_CACHE".equalsIgnoreCase(mt)
+                        || "Cache2D".equalsIgnoreCase(mt) || "CACHE_2D".equalsIgnoreCase(mt)) {
+                    break;
+                }
+                Object inner = invokeNoArg(df, "wrapped");
+                if (inner instanceof DensityFunction innerDf && innerDf != df) { df = innerDf; continue; }
+            } else if (cn.equals("BlendDensity") || cn.equals("NoiseChunk$FlatCache")
                     || cn.equals("FlatCache") || cn.equals("Cache2D") || cn.equals("CacheOnce") || cn.equals("Interpolated")) {
                 Object inner = invokeNoArg(df, "wrapped");
                 if (inner == null) inner = invokeNoArg(df, "input");

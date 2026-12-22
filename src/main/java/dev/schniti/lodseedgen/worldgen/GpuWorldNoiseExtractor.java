@@ -236,9 +236,60 @@ public final class GpuWorldNoiseExtractor implements AutoCloseable {
             extractNormalNoise(nn, octs);
             double sum = 0.0;
             for (OctaveData o : octs) {
-                sum += o.amp * sampleImprovedCpu(o, x * o.freq, y * o.freq, z * o.freq);
+                sum += o.amp * sampleImprovedCpu(o, x * o.freq, y * o.freq, z * o.freq, 0.0, 0.0);
             }
             return sum;
+        } catch (Throwable t) {
+            return Double.NaN;
+        }
+    }
+
+    public static double verifyBlendedNoiseCpu(net.minecraft.world.level.levelgen.synth.BlendedNoise bn, double x, double y, double z) {
+        try {
+            Field fMin = bn.getClass().getDeclaredField("minLimitNoise"); fMin.setAccessible(true);
+            Field fMax = bn.getClass().getDeclaredField("maxLimitNoise"); fMax.setAccessible(true);
+            Field fMain = bn.getClass().getDeclaredField("mainNoise"); fMain.setAccessible(true);
+            Field fXzM = bn.getClass().getDeclaredField("xzMultiplier"); fXzM.setAccessible(true);
+            Field fYM  = bn.getClass().getDeclaredField("yMultiplier"); fYM.setAccessible(true);
+            Field fXzF = bn.getClass().getDeclaredField("xzFactor"); fXzF.setAccessible(true);
+            Field fYF  = bn.getClass().getDeclaredField("yFactor"); fYF.setAccessible(true);
+            Field fSm  = bn.getClass().getDeclaredField("smearScaleMultiplier"); fSm.setAccessible(true);
+
+            double xzM = fXzM.getDouble(bn), yM = fYM.getDouble(bn);
+            double xzF = fXzF.getDouble(bn), yF = fYF.getDouble(bn);
+            double smearM = fSm.getDouble(bn);
+
+            List<OctaveData> minOcts = new ArrayList<>(), maxOcts = new ArrayList<>(), mainOcts = new ArrayList<>();
+            extractBlendedPerlin((PerlinNoise) fMin.get(bn), 16, 65536.0, minOcts);
+            extractBlendedPerlin((PerlinNoise) fMax.get(bn), 16, 65536.0, maxOcts);
+            extractBlendedPerlin((PerlinNoise) fMain.get(bn), 8, 20.0, mainOcts);
+
+            double sx = x * xzM, sy = y * yM, sz = z * xzM;
+            double mx = sx / xzF, my = sy / yF, mz = sz / xzF;
+            double smear = yM * smearM;
+            double mainSmear = smear / yF;
+
+            double mainSum = 0.0;
+            for (OctaveData o : mainOcts) {
+                double d = o.freq;
+                mainSum += o.amp * sampleImprovedCpu(o, PerlinNoise.wrap(mx * d), PerlinNoise.wrap(my * d), PerlinNoise.wrap(mz * d), mainSmear * d, my * d);
+            }
+            double blend = mainSum + 0.5;
+            double minSum = 0.0, maxSum = 0.0;
+            if (blend < 1.0) {
+                for (OctaveData o : minOcts) {
+                    double d = o.freq;
+                    minSum += o.amp * sampleImprovedCpu(o, PerlinNoise.wrap(sx * d), PerlinNoise.wrap(sy * d), PerlinNoise.wrap(sz * d), smear * d, sy * d);
+                }
+            }
+            if (blend > 0.0) {
+                for (OctaveData o : maxOcts) {
+                    double d = o.freq;
+                    maxSum += o.amp * sampleImprovedCpu(o, PerlinNoise.wrap(sx * d), PerlinNoise.wrap(sy * d), PerlinNoise.wrap(sz * d), smear * d, sy * d);
+                }
+            }
+            double clamped = Math.max(0.0, Math.min(1.0, blend));
+            return minSum + clamped * (maxSum - minSum);
         } catch (Throwable t) {
             return Double.NaN;
         }
@@ -251,10 +302,16 @@ public final class GpuWorldNoiseExtractor implements AutoCloseable {
             {1,1,0},{0,-1,1},{-1,1,0},{0,-1,-1}
     };
 
-    private static double sampleImprovedCpu(OctaveData o, double x, double y, double z) {
+    private static double sampleImprovedCpu(OctaveData o, double x, double y, double z, double yScale, double yMax) {
         double sx = x + o.xo, sy = y + o.yo, sz = z + o.zo;
         int ix = (int) Math.floor(sx), iy = (int) Math.floor(sy), iz = (int) Math.floor(sz);
         double fx = sx - ix, fy = sy - iy, fz = sz - iz;
+        double yShift = 0.0;
+        if (yScale != 0.0) {
+            double t = (yMax >= 0.0 && yMax < fy) ? yMax : fy;
+            yShift = Math.floor(t / yScale + 1.0e-7) * yScale;
+        }
+        double fyG = fy - yShift;
         double u = fx*fx*fx*(fx*(fx*6-15)+10);
         double v = fy*fy*fy*(fy*(fy*6-15)+10);
         double w = fz*fz*fz*(fz*(fz*6-15)+10);
@@ -265,14 +322,14 @@ public final class GpuWorldNoiseExtractor implements AutoCloseable {
         int B = (o.perm[(X + 1) & 255] & 255) + Y;
         int BA = (o.perm[B & 255] & 255) + Z;
         int BB = (o.perm[(B + 1) & 255] & 255) + Z;
-        double n000 = gdot(o.perm[AA & 255], fx, fy, fz);
-        double n100 = gdot(o.perm[BA & 255], fx - 1, fy, fz);
-        double n010 = gdot(o.perm[AB & 255], fx, fy - 1, fz);
-        double n110 = gdot(o.perm[BB & 255], fx - 1, fy - 1, fz);
-        double n001 = gdot(o.perm[(AA + 1) & 255], fx, fy, fz - 1);
-        double n101 = gdot(o.perm[(BA + 1) & 255], fx - 1, fy, fz - 1);
-        double n011 = gdot(o.perm[(AB + 1) & 255], fx, fy - 1, fz - 1);
-        double n111 = gdot(o.perm[(BB + 1) & 255], fx - 1, fy - 1, fz - 1);
+        double n000 = gdot(o.perm[AA & 255], fx, fyG, fz);
+        double n100 = gdot(o.perm[BA & 255], fx - 1, fyG, fz);
+        double n010 = gdot(o.perm[AB & 255], fx, fyG - 1, fz);
+        double n110 = gdot(o.perm[BB & 255], fx - 1, fyG - 1, fz);
+        double n001 = gdot(o.perm[(AA + 1) & 255], fx, fyG, fz - 1);
+        double n101 = gdot(o.perm[(BA + 1) & 255], fx - 1, fyG, fz - 1);
+        double n011 = gdot(o.perm[(AB + 1) & 255], fx, fyG - 1, fz - 1);
+        double n111 = gdot(o.perm[(BB + 1) & 255], fx - 1, fyG - 1, fz - 1);
         double nx00 = n000 + u * (n100 - n000);
         double nx10 = n010 + u * (n110 - n010);
         double nx01 = n001 + u * (n101 - n001);

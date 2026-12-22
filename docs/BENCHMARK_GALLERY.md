@@ -6,7 +6,22 @@ All clinical tests run in **locked Spectator Mode** (zero hand/HUD, locked sun `
 
 ---
 
-## 1. Zoomed 1:1 Clinical Patch Comparisons (Iteration 81 — Clean Hand-Free & Skyband-Free Methodology)
+## 1. Zoomed 1:1 Sunlit Clinical Patch Comparisons (Iteration 83 — Exact 3D `finalDensity()` + 153 KB Mod-Agnostic 5D GPU Biome LUT)
+
+### A. Sunlit Forest Hillside (`SunlitForest close & dist`, `LOD 0`)
+![SunlitForest close LOD 0](benchmarks/iter83/strip_SunlitForest_close_lod0.png)
+![SunlitForest dist LOD 0](benchmarks/iter83/strip_SunlitForest_dist_lod0.png)
+
+### B. Sunlit Stony Coastal Cliff & Ocean (`SunlitCoast close`, `LOD 0`)
+![SunlitCoast close LOD 0](benchmarks/iter83/strip_SunlitCoast_close_lod0.png)
+
+### C. Sunlit Alpine Frozen Peaks & Snowy Grove (`SunlitAlpine close`, `LOD 0` & `LOD 2`)
+![SunlitAlpine close LOD 0](benchmarks/iter83/strip_SunlitAlpine_close_lod0.png)
+![SunlitAlpine close LOD 2](benchmarks/iter83/strip_SunlitAlpine_close_lod2.png)
+
+---
+
+## 1b. Historical Baseline (Iteration 81 — Legacy Spawn Patches)
 
 ### A. Coastal Bay + Beach + Terraced Hills (`CoastBay dist`, `LOD 0`)
 ![CoastBay dist LOD 0](benchmarks/iter81/strip_CoastBay_dist_lod0.png)

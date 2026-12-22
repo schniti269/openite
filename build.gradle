@@ -15,7 +15,9 @@ loom {
         client {
             if (project.hasProperty("quickPlayWorld")) {
                 programArgs "--quickPlaySingleplayer", project.property("quickPlayWorld").toString()
-                if (project.hasProperty("flickerBench")) {
+                if (project.hasProperty("geoBench")) {
+                    vmArg "-Dlodseedgen.geobench=true"
+                } else if (project.hasProperty("flickerBench")) {
                     vmArg "-Dlodseedgen.flicker=true"
                 } else if (project.hasProperty("semanticBench")) {
                     vmArg "-Dlodseedgen.semantic=true"

@@ -12,6 +12,7 @@ layout(local_size_x = 32, local_size_y = 1, local_size_z = 8) in; // 256 threads
 shared float sSurfY[32][32];
 shared float sTemp[9][9];
 shared float sHum[9][9];
+shared uint sBiomeIdx[9][9];
 shared uint sTopVoxel[32][32];
 shared int sLocalY[32][32];
 shared uint sQuadCount;
@@ -56,6 +57,24 @@ layout(std430, binding = 5) readonly buffer StructureStampBuffer {
     ivec4 stampHeader;
     GpuStructureStamp stamps[];
 };
+
+layout(std430, binding = 6) readonly buffer BiomeLutBuffer {
+    uvec4 biomeHeader;       // x=hasBiomeLut, y=biomeCount, z=dimType, w=pad
+    uvec4 biomePalette[256]; // x=grassRgb, y=foliageRgb, z=waterRgb, w=topMat|(subMat<<8)|(treeDens<<16)|(treeStyle<<24)
+    uint  biomeLutWords[];   // 4,800 words = 19,200 uint8 entries (10T x 10H x 8C x 6E x 4W)
+};
+
+uint lookupBiomeLut(float tp, float hm, float ct, float er, float wd) {
+    if (biomeHeader.x == 0u) return 0u;
+    uint it = uint(clamp(int(floor((tp + 0.95) * (10.0 / 1.90))), 0, 9));
+    uint ih = uint(clamp(int(floor((hm + 0.95) * (10.0 / 1.90))), 0, 9));
+    uint ic = uint(clamp(int(floor((ct + 0.75) * (24.0 / 1.75))), 0, 23));
+    uint ie = uint(clamp(int(floor((er + 0.95) * (8.0  / 1.90))), 0, 7));
+    uint iw = uint(clamp(int(floor((wd + 0.95) * (8.0  / 1.90))), 0, 7));
+    uint idx = (((iw * 8u + ie) * 24u + ic) * 10u + ih) * 10u + it;
+    uint word = biomeLutWords[idx >> 2u];
+    return (word >> ((idx & 3u) * 8u)) & 255u;
+}
 
 uniform int uWorldSeed;
 
@@ -117,6 +136,63 @@ float sampleRealNoise3D(int ch, vec3 pos) {
         sum += amp * sampleImprovedOctave(idx, pos.x * freq, pos.y * freq, pos.z * freq);
     }
     return sum;
+}
+
+float sampleImprovedOctaveSmeared(uint octIdx, float x, float y, float z, float yScale, float yMax) {
+    float sx = x + octaves[octIdx].freqAmpOriginXY.z;
+    float sy = y + octaves[octIdx].freqAmpOriginXY.w;
+    float sz = z + octaves[octIdx].originZPad.x;
+    int ix = int(floor(sx)), iy = int(floor(sy)), iz = int(floor(sz));
+    float fx = sx - float(ix), fy = sy - float(iy), fz = sz - float(iz);
+    float yShift = 0.0;
+    if (yScale != 0.0) {
+        float t = (yMax >= 0.0 && yMax < fy) ? yMax : fy;
+        yShift = floor(t / yScale + 1e-7) * yScale;
+    }
+    float fyG = fy - yShift;
+    float u = mcFade(fx), v = mcFade(fy), w = mcFade(fz);
+    uint X = uint(ix) & 255u, Y = uint(iy) & 255u, Z = uint(iz) & 255u;
+    uint A  = permAt(octIdx, X) + Y;
+    uint AA = permAt(octIdx, A) + Z;
+    uint AB = permAt(octIdx, A + 1u) + Z;
+    uint B  = permAt(octIdx, X + 1u) + Y;
+    uint BA = permAt(octIdx, B) + Z;
+    uint BB = permAt(octIdx, B + 1u) + Z;
+    float n000 = gradDot(permAt(octIdx, AA),      fx,       fyG,       fz);
+    float n100 = gradDot(permAt(octIdx, BA),      fx - 1.0, fyG,       fz);
+    float n010 = gradDot(permAt(octIdx, AB),      fx,       fyG - 1.0, fz);
+    float n110 = gradDot(permAt(octIdx, BB),      fx - 1.0, fyG - 1.0, fz);
+    float n001 = gradDot(permAt(octIdx, AA + 1u), fx,       fyG,       fz - 1.0);
+    float n101 = gradDot(permAt(octIdx, BA + 1u), fx - 1.0, fyG,       fz - 1.0);
+    float n011 = gradDot(permAt(octIdx, AB + 1u), fx,       fyG - 1.0, fz - 1.0);
+    float n111 = gradDot(permAt(octIdx, BB + 1u), fx - 1.0, fyG - 1.0, fz - 1.0);
+    return mix(mix(mix(n000, n100, u), mix(n010, n110, u), v),
+               mix(mix(n001, n101, u), mix(n011, n111, u), v), w);
+}
+
+float sampleBlendedPerlinChannel(int ch, vec3 pos, float smearBase) {
+    if (ch < 0 || ch >= 64) return 0.0;
+    int first = noiseMeta[ch].x;
+    int count = noiseMeta[ch].y;
+    float sum = 0.0;
+    for (int i = 0; i < count; i++) {
+        uint idx = uint(first + i);
+        float d = octaves[idx].freqAmpOriginXY.x;
+        float amp = octaves[idx].freqAmpOriginXY.y;
+        vec3 wp = pos * d - floor(pos * d * (1.0 / 33554432.0) + 0.5) * 33554432.0;
+        sum += amp * sampleImprovedOctaveSmeared(idx, wp.x, wp.y, wp.z, smearBase * d, pos.y * d);
+    }
+    return sum;
+}
+
+float lodBlendedNoise(int minCh, int maxCh, int mainCh, vec3 pos, float xzM, float yM, float xzF, float yF, float smearM) {
+    vec3 sp = vec3(pos.x * xzM, pos.y * yM, pos.z * xzM);
+    vec3 mp = vec3(sp.x / xzF, sp.y / yF, sp.z / xzF);
+    float smear = yM * smearM;
+    float blend = sampleBlendedPerlinChannel(mainCh, mp, smear / yF) + 0.5;
+    float minVal = (blend < 1.0) ? sampleBlendedPerlinChannel(minCh, sp, smear) : 0.0;
+    float maxVal = (blend > 0.0) ? sampleBlendedPerlinChannel(maxCh, sp, smear) : 0.0;
+    return mix(minVal, maxVal, clamp(blend, 0.0, 1.0));
 }
 
 float hash21(vec2 p, int seed) {
@@ -218,20 +294,27 @@ void main() {
         uint cx = min(gx * 4u, 31u);
         uint cz = min(gz * 4u, 31u);
         vec2 worldXZ = vec2(uBrickOrigin.xz) + vec2(float(cx), float(cz)) * float(uVoxelStep);
-        float sy = seaLevel, tp = 0.0, hm = 0.0;
+        float sy = seaLevel, tp = 0.0, hm = 0.0, ct = 0.0, er = 0.0, wd = 0.0;
 #ifdef HAS_COMPILED_NOISE_ROUTER
         if (uDimensionType == 0 && noiseMeta[64].x != 0) {
-            evalCompiledColumn(worldXZ, sy, tp, hm);
-            // Taper land-calibrated bias smoothly below seaLevel so coastal bay sand & seabeds match real underwater depth!
-            if (sy < seaLevel + 2.0) {
-                sy -= smoothstep(seaLevel + 2.0, seaLevel - 10.0, sy) * 6.0;
+#ifdef HAS_EXACT_3D_SURFACE
+            if (uVoxelStep <= 2) {
+                evalCompiledColumnExact(worldXZ, sy, tp, hm, ct, er, wd);
+            } else {
+                evalCompiledColumnClimate(worldXZ, sy, tp, hm, ct, er, wd);
             }
+#elif defined(HAS_CLIMATE_5D)
+            evalCompiledColumnClimate(worldXZ, sy, tp, hm, ct, er, wd);
+#else
+            evalCompiledColumn(worldXZ, sy, tp, hm);
+#endif
             sy = clamp(sy, 2.0, 320.0);
         }
 #endif
         sSurfY[cx][cz] = sy;
         sTemp[gx][gz] = tp;
         sHum[gx][gz] = hm;
+        sBiomeIdx[gx][gz] = (biomeHeader.x != 0u) ? lookupBiomeLut(tp, hm, ct, er, wd) : classifyBiomeTint(tp, hm, sy);
         atomicMin(sBrickMinY, int(floor(sy)));
         atomicMax(sBrickMaxY, int(ceil(max(sy, seaLevel))) + 12);
     }
@@ -266,24 +349,31 @@ void main() {
         sSurfY[lx][z] = sy;
 
         vec2 worldXZ = vec2(uBrickOrigin.xz) + vec2(float(lx), float(z)) * float(uVoxelStep);
-        uint matId = 2u;
-        uint biomeId = classifyBiomeTint(tp, hm, sy);
+        uint biomeId = sBiomeIdx[gx0][gz0];
+        uint packedBiome = (biomeHeader.x != 0u) ? biomePalette[min(biomeId, 255u)].w : 0x00000A02u;
+        uint bTopMat = packedBiome & 255u;
+        uint matId = bTopMat;
         float finalY = sy;
 
-        // Authentic Minecraft + Tectonic snowline:
-        // Cold biomes (tp < -0.18) get snow above Y=96; temperate biomes only get snow on extreme alpine peaks (Y > 148)!
-        // Temperate hills between Y=112..148 become Stony Peaks / Windswept rocky crags instead of unnatural white tabletops!
+        // Mod-agnostic live Biome Surface Rules:
+        // Respects exact live biome topMat (Stony Peaks -> stone, Badlands -> terracotta, Desert/Beach -> sand,
+        // Snowy Slopes -> snow, Nether -> netherrack/basalt, End -> end_stone) + alpine snowline & underwater seabed!
         float snowNoise = 6.0 * sin(worldXZ.x * 0.025 + worldXZ.y * 0.017) + 4.0 * cos(worldXZ.y * 0.031 - worldXZ.x * 0.013);
-        if ((tp < -0.18 && sy > 96.0 + snowNoise) || sy > 148.0 + snowNoise) {
-            matId = 3u; biomeId = 3u;
+        if (bTopMat == 1u || bTopMat == 19u || bTopMat == 6u || bTopMat == 9u) {
+            // Stony Peaks, Stony Shore, Jagged Peaks, Badlands, Nether: keep authentic biome rock/terracotta down to sea level!
+            matId = (sy < seaLevel - 16.0) ? 1u : bTopMat;
+        } else if (bTopMat == 3u || (tp < -0.18 && sy > 96.0 + snowNoise) || sy > 152.0 + snowNoise) {
+            matId = 3u;
         } else if (sy > 114.0 + snowNoise * 0.8 && tp >= -0.18) {
-            matId = (sy > 124.0 + snowNoise * 0.5) ? 1u : 11u; // Stony Peaks / gravel alpine transition
+            matId = (sy > 124.0 + snowNoise * 0.5) ? 1u : 11u;
         } else if (sy < seaLevel - 16.0) {
             matId = (sy < 32.0) ? 1u : 11u;
-        } else if (sy <= seaLevel + 1.5 || (tp > 0.68 && hm < -0.22)) {
+        } else if ((bTopMat == 5u && ((tp > 0.45 && hm < -0.05) || sy <= seaLevel + 6.0)) || sy <= seaLevel + 1.5) {
             matId = 5u;
+        } else if (bTopMat == 5u) {
+            matId = 1u; // Tall coastal cliffs above beach level expose stone, not sand!
         } else {
-            matId = (biomeId == 7u) ? 20u : 2u;
+            matId = bTopMat;
             // Fast biome-valid surface structure foundation & organic village paths (no artificial gray waffle grid!)
             int numStamps = min(stampHeader.x, 128);
             if (numStamps > 0 && sy > seaLevel + 2.0 && sy < 104.0) {
@@ -352,10 +442,15 @@ void main() {
         uint curVox = sTopVoxel[lx][z];
         uint matId = curVox & 0xFFFFu;
         uint biomeId = (curVox >> 24u) & 0xFFu;
-        // Steep rocky cliffs expose bare stone like MC's SteepCondition (down to seaLevel+2 so lower outcrops match real stone!)
-        if ((slope > 1.75 && hC > seaLevel + 2.0 && (matId == 2u || matId == 20u))
-                || (slope > 1.45 && hC > 102.0 && matId == 3u)) {
+        // Steep rocky cliffs expose bare stone ONLY in mountain/stony biomes (NOT normal forest/plains hills!)
+        // Snowy groves expose biome sub-material (dirt in grove, packed ice in frozen_peaks, stone in snowy_slopes)!
+        uint packedB2b = (biomeHeader.x != 0u) ? biomePalette[min(biomeId, 255u)].w : 0x00000A02u;
+        uint bSubMat2b = (packedB2b >> 8u) & 255u;
+        if ((slope > 1.75 && (hC > 118.0 || bSubMat2b == 1u) && (matId == 2u || matId == 20u))
+                || (slope > 1.25 && hC > seaLevel + 3.0 && matId == 5u)) {
             matId = 1u;
+        } else if (slope > 1.55 && hC > 102.0 && matId == 3u) {
+            matId = (bSubMat2b != 0u) ? bSubMat2b : 1u;
         }
         sTopVoxel[lx][z] = packVoxel(matId, skyL << 4u, biomeId);
     }
@@ -480,17 +575,25 @@ void main() {
                 if (ly < 0 || ly >= 29) continue;
                 uint v = sTopVoxel[cx][cz];
                 uint mId = v & 0xFFFFu;
-                if (mId != 2u && mId != 20u) continue;
+                if (mId != 2u && mId != 20u && mId != 3u) continue;
                 float sy = sSurfY[cx][cz];
-                if (sy <= seaLevel + 2.0 || sy >= 114.0) continue;
+                if (sy <= seaLevel + 2.0 || (biomeHeader.x == 0u && sy >= 114.0)) continue;
 
                 float tp = sTemp[cx >> 2u][cz >> 2u];
                 float hm = sHum[cx >> 2u][cz >> 2u];
-                if (tp < -0.50 || tp > 0.68) continue;
-
-                float forestDensity = (hm > -0.14)
-                        ? clamp(0.32 + (hm + 0.14) * 1.45, 0.28, 0.84)
-                        : clamp(0.03 + (hm + 0.35) * 0.12, 0.01, 0.06);
+                uint bIdx = sBiomeIdx[cx >> 2u][cz >> 2u];
+                uint packedB = (biomeHeader.x != 0u) ? biomePalette[min(bIdx, 255u)].w : 0u;
+                float forestDensity;
+                uint treeStyle;
+                if (biomeHeader.x != 0u) {
+                    forestDensity = float((packedB >> 16u) & 255u) * (1.0 / 255.0);
+                    treeStyle = (packedB >> 24u) & 255u;
+                    if (treeStyle == 0u || forestDensity < 0.005) continue;
+                } else {
+                    if (tp < -0.50 || tp > 0.68) continue;
+                    forestDensity = (hm > -0.08) ? clamp(0.28 + (hm + 0.08) * 1.55, 0.24, 0.84) : 0.004;
+                    treeStyle = (tp < -0.15) ? 2u : 1u;
+                }
 
                 float spawnH = hash21(cellId, uWorldSeed + 991);
                 if (spawnH >= forestDensity) continue;
@@ -498,16 +601,19 @@ void main() {
                 float spH = hash21(cellId + 71.3, uWorldSeed + 2027);
                 uint skyLight = (v >> 16u) & 0xFFu;
                 uint biomeId  = (v >> 24u) & 0xFFu;
-                bool isSpruce = (tp < -0.15);
-                bool isBirch  = (!isSpruce && spH < 0.48);
+                bool isSpruce = (treeStyle == 2u);
+                bool isJungle = (treeStyle == 3u);
+                bool isBirch  = (treeStyle == 6u) || (treeStyle == 1u && spH < 0.42);
                 uint leafMat  = isSpruce ? 17u : (isBirch ? 18u : 16u);
                 uint trunkMat = isBirch ? 29u : 21u;
                 uint leafVox  = packVoxel(leafMat, skyLight, biomeId);
                 uint lowLeafVox = packVoxel(leafMat, max(skyLight - 0x40u, 0x70u), biomeId);
                 uint trunkVox = packVoxel(trunkMat, max(skyLight - 0x50u, 0x60u), biomeId);
+                uint snowCapVox = packVoxel(3u, skyLight, biomeId);
+                bool snowyTree = (mId == 3u);
 
                 if (uVoxelStep == 1) {
-                    uint th = isSpruce ? 2u : (3u + uint(spH > 0.72));
+                    uint th = isJungle ? (6u + uint(spH * 5.0)) : (isSpruce ? 2u : (3u + uint(spH > 0.72)));
                     uint actualTh = min(th, uint(max(31 - ly, 0)));
                     if (actualTh >= 1u) {
                         emitQuadFused(2u, 1u, actualTh, uvec3(cx, uint(ly + 1), cz), trunkVox, uQuadBaseOffset, uQuadCapacity);
@@ -522,7 +628,8 @@ void main() {
                         int capY = crownY + lowerH;
                         if (capY < 32) {
                             if (isSpruce) {
-                                emitBoxClamped(lxTree, capY, lzTree, 1, min(2, 32 - capY), 1, leafVox, uQuadBaseOffset, uQuadCapacity);
+                                int tipH = min(2, 32 - capY);
+                                emitBoxClamped(lxTree, capY, lzTree, 1, tipH, 1, snowyTree ? snowCapVox : leafVox, uQuadBaseOffset, uQuadCapacity);
                             } else {
                                 emitBoxClamped(lxTree - 1, capY, lzTree - 1, 2, 1, 2, leafVox, uQuadBaseOffset, uQuadCapacity);
                             }
@@ -535,6 +642,9 @@ void main() {
                     emitQuadFused(4u, 1u, 2u, uvec3(cx, uint(ly + 1), cz), trunkVox, uQuadBaseOffset, uQuadCapacity);
                     emitQuadFused(5u, 1u, 2u, uvec3(cx, uint(ly + 1), cz), trunkVox, uQuadBaseOffset, uQuadCapacity);
                     emitBoxClamped(lxTree - 1, ly + 2, lzTree - 1, 2, min(2, 30 - ly), 2, leafVox, uQuadBaseOffset, uQuadCapacity);
+                    if (snowyTree && ly + 4 < 32) {
+                        emitBoxClamped(lxTree, ly + 4, lzTree, 1, 1, 1, snowCapVox, uQuadBaseOffset, uQuadCapacity);
+                    }
                 } else {
                     uint impH = (uVoxelStep == 4) ? 2u : 1u;
                     if (ly + int(impH) + 1 >= 32) continue;

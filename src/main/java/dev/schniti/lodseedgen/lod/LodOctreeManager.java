@@ -80,7 +80,7 @@ public final class LodOctreeManager {
 
         int camXi = (int) Math.floor(camX);
         int camZi = (int) Math.floor(camZ);
-        final int ringR = activeRingR; // Screen-space FOV-scaled parent-aligned clipmap ring (18..26, 0% gap, 0% overlap!)
+        final int ringR = (forceLod >= 0) ? 8 : activeRingR; // Clinical mode only needs 8-brick radius (generates in 1 frame!)
         final int holeR = ringR / 2;
 
         for (int lod = MAX_LOD_LEVEL; lod >= 0; lod--) {
@@ -102,7 +102,7 @@ public final class LodOctreeManager {
             // Cover ocean seabed, sea level (Y=62), AND tall Tectonic alpine peaks up to Y=191 (LOD0) / Y=255 (LOD1+)!
             // Phase-1 SM early-exit skips empty sky bricks in ~0.05ms, eliminating see-through mountain tops at near-zero cost!
             int minBy = (lod == 0) ? 1 : 0;
-            int maxBy = (lod == 0) ? 5 : (lod == 1 ? 3 : (lod == 2 ? 1 : 0));
+            int maxBy = (lod == 0) ? 7 : (lod == 1 ? 3 : (lod == 2 ? 1 : 0));
 
             for (int bz = centerBz - ringR; bz < centerBz + ringR; bz++) {
                 for (int bx = centerBx - ringR; bx < centerBx + ringR; bx++) {

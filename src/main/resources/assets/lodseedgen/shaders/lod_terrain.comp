@@ -142,6 +142,63 @@ float sampleRealNoiseChannel(int ch, vec2 quartXZ) {
     return sampleRealNoise3D(ch, vec3(quartXZ.x, 0.0, quartXZ.y));
 }
 
+float sampleImprovedOctaveSmeared(uint octIdx, float x, float y, float z, float yScale, float yMax) {
+    float sx = x + octaves[octIdx].freqAmpOriginXY.z;
+    float sy = y + octaves[octIdx].freqAmpOriginXY.w;
+    float sz = z + octaves[octIdx].originZPad.x;
+    int ix = int(floor(sx)), iy = int(floor(sy)), iz = int(floor(sz));
+    float fx = sx - float(ix), fy = sy - float(iy), fz = sz - float(iz);
+    float yShift = 0.0;
+    if (yScale != 0.0) {
+        float t = (yMax >= 0.0 && yMax < fy) ? yMax : fy;
+        yShift = floor(t / yScale + 1e-7) * yScale;
+    }
+    float fyG = fy - yShift;
+    float u = mcFade(fx), v = mcFade(fy), w = mcFade(fz);
+    uint X = uint(ix) & 255u, Y = uint(iy) & 255u, Z = uint(iz) & 255u;
+    uint A  = permAt(octIdx, X) + Y;
+    uint AA = permAt(octIdx, A) + Z;
+    uint AB = permAt(octIdx, A + 1u) + Z;
+    uint B  = permAt(octIdx, X + 1u) + Y;
+    uint BA = permAt(octIdx, B) + Z;
+    uint BB = permAt(octIdx, B + 1u) + Z;
+    float n000 = gradDot(permAt(octIdx, AA),      fx,       fyG,       fz);
+    float n100 = gradDot(permAt(octIdx, BA),      fx - 1.0, fyG,       fz);
+    float n010 = gradDot(permAt(octIdx, AB),      fx,       fyG - 1.0, fz);
+    float n110 = gradDot(permAt(octIdx, BB),      fx - 1.0, fyG - 1.0, fz);
+    float n001 = gradDot(permAt(octIdx, AA + 1u), fx,       fyG,       fz - 1.0);
+    float n101 = gradDot(permAt(octIdx, BA + 1u), fx - 1.0, fyG,       fz - 1.0);
+    float n011 = gradDot(permAt(octIdx, AB + 1u), fx,       fyG - 1.0, fz - 1.0);
+    float n111 = gradDot(permAt(octIdx, BB + 1u), fx - 1.0, fyG - 1.0, fz - 1.0);
+    return mix(mix(mix(n000, n100, u), mix(n010, n110, u), v),
+               mix(mix(n001, n101, u), mix(n011, n111, u), v), w);
+}
+
+float sampleBlendedPerlinChannel(int ch, vec3 pos, float smearBase) {
+    if (ch < 0 || ch >= 64) return 0.0;
+    int first = noiseMeta[ch].x;
+    int count = noiseMeta[ch].y;
+    float sum = 0.0;
+    for (int i = 0; i < count; i++) {
+        uint idx = uint(first + i);
+        float d = octaves[idx].freqAmpOriginXY.x;
+        float amp = octaves[idx].freqAmpOriginXY.y;
+        vec3 wp = pos * d - floor(pos * d * (1.0 / 33554432.0) + 0.5) * 33554432.0;
+        sum += amp * sampleImprovedOctaveSmeared(idx, wp.x, wp.y, wp.z, smearBase * d, pos.y * d);
+    }
+    return sum;
+}
+
+float lodBlendedNoise(int minCh, int maxCh, int mainCh, vec3 pos, float xzM, float yM, float xzF, float yF, float smearM) {
+    vec3 sp = vec3(pos.x * xzM, pos.y * yM, pos.z * xzM);
+    vec3 mp = vec3(sp.x / xzF, sp.y / yF, sp.z / xzF);
+    float smear = yM * smearM;
+    float blend = sampleBlendedPerlinChannel(mainCh, mp, smear / yF) + 0.5;
+    float minVal = (blend < 1.0) ? sampleBlendedPerlinChannel(minCh, sp, smear) : 0.0;
+    float maxVal = (blend > 0.0) ? sampleBlendedPerlinChannel(maxCh, sp, smear) : 0.0;
+    return mix(minVal, maxVal, clamp(blend, 0.0, 1.0));
+}
+
 // Fast integer hash for deterministic tree placement & multiplayer fallback
 float hash21(vec2 p, int seed) {
     uvec2 q = uvec2(ivec2(floor(p))) ^ uvec2(uint(seed), uint(seed * 1664525 + 1013904223));

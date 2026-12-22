@@ -85,6 +85,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
     private static DefaultDimensionWorldgenPipeline activeWorldgenPipeline;
     private static GpuWorldNoiseExtractor gpuNoiseExtractor;
     private static GpuStructureStampExtractor gpuStructureExtractor;
+    private static dev.schniti.lodseedgen.worldgen.GpuBiomeLutExtractor gpuBiomeExtractor;
     private static RealWorldgenBrickSampler realWorldgenSampler;
 
     private static KeyMapping openConfigKey;
@@ -332,10 +333,21 @@ public final class LodSeedGenClient implements ClientModInitializer {
             var serverLevel = client.getSingleplayerServer().overworld();
             activeWorldSeed = serverLevel.getSeed();
             compileActiveNoiseRouterToGpu(serverLevel);
+            if ("true".equalsIgnoreCase(System.getProperty("lodseedgen.geobench"))) {
+                client.getSingleplayerServer().execute(() -> {
+                    dev.schniti.lodseedgen.bench.GeoSurfaceBenchmark.runAll(serverLevel);
+                    client.execute(client::stop);
+                });
+                return;
+            }
             if (gpuStructureExtractor != null) {
                 int pcx = (client.player != null) ? ((int) client.player.getX() >> 4) : 0;
                 int pcz = (client.player != null) ? ((int) client.player.getZ() >> 4) : 0;
                 gpuStructureExtractor.scanAndUpload(serverLevel, pcx, pcz, 128);
+            }
+            if (gpuBiomeExtractor != null) {
+                int dt = activeDimensionId.contains("nether") ? 1 : (activeDimensionId.contains("end") ? 2 : 0);
+                gpuBiomeExtractor.extractAndUpload(serverLevel, dt);
             }
             if (realWorldgenSampler != null) {
                 realWorldgenSampler.setActiveLevel(serverLevel);
@@ -411,6 +423,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
         int dimType = activeWorldgenPipeline.getDimensionTypeId();
         int noiseSsbo = (gpuNoiseExtractor != null) ? gpuNoiseExtractor.getNoiseSsboId() : 0;
         int structSsbo = (gpuStructureExtractor != null) ? gpuStructureExtractor.getStampSsboId() : 0;
+        int biomeSsbo = (gpuBiomeExtractor != null) ? gpuBiomeExtractor.getBiomeSsboId() : 0;
         int dispatched = 0;
 
         if (GPU_GEN_QUERIES[0] == 0) {
@@ -516,6 +529,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
                         dimType,
                         noiseSsbo,
                         structSsbo,
+                        biomeSsbo,
                         quadAllocator.getQuadPoolSsboId(),
                         brickMetaTable.getSsboId()
                 );
@@ -713,6 +727,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
     private static int semModeIdx = 0;  // 0=close, 1=dist
     private static int semStepIdx = 0;  // 0=LOD0, 1=LOD1, 2=LOD2, 3=LOD3, 4=REAL
     private static int semStepStart = 0;
+    private static int semRealLoadedTick = -1;
     private static boolean semEvalStarted = false;
 
     /**
@@ -725,6 +740,10 @@ public final class LodSeedGenClient implements ClientModInitializer {
         semTick++;
         var p = client.player;
         if (p == null) return;
+        client.options.pauseOnLostFocus = false;
+        if (client.gui.screen() != null) {
+            client.gui.setScreen(null);
+        }
         p.setNoGravity(true);
         p.setDeltaMovement(0.0, 0.0, 0.0);
         showHud = false;
@@ -773,6 +792,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
                         }
                     }
                     LOGGER.info("[ClinicalSemantic] SEMANTIC_BENCHMARK_COMPLETE");
+                    client.execute(client::stop);
                 });
             }
             return;
@@ -805,7 +825,25 @@ public final class LodSeedGenClient implements ClientModInitializer {
                 octreeManager.setForceLod(semStepIdx);
                 if (hiZCullingPipeline != null) hiZCullingPipeline.setForceLod(semStepIdx);
             }
-            if (elapsed == 35 && pendingScreenshotName == null) {
+            if (((elapsed >= 10 && octreeManager.getPendingCount() == 0) || elapsed >= 60) && pendingScreenshotName == null) {
+                if (semStepIdx == 0 && semModeIdx == 0) {
+                    int bMatch = 0;
+                    StringBuilder sb = new StringBuilder();
+                    for (var bs : octreeManager.getAllBricks()) {
+                        int lod = dev.schniti.lodseedgen.lod.LodNodeKey.unpackLod(bs.nodeKey);
+                        int bx = dev.schniti.lodseedgen.lod.LodNodeKey.unpackX(bs.nodeKey);
+                        int by = dev.schniti.lodseedgen.lod.LodNodeKey.unpackY(bs.nodeKey);
+                        int bz = dev.schniti.lodseedgen.lod.LodNodeKey.unpackZ(bs.nodeKey);
+                        int sz = dev.schniti.lodseedgen.lod.LodNodeKey.brickWorldSizeBlocks(lod);
+                        int ox = bx * sz, oz = bz * sz;
+                        if (ox + sz > patch.minX() && ox < patch.maxX() && oz + sz > patch.minZ() && oz < patch.maxZ()) {
+                            bMatch++;
+                            if (bMatch <= 16) sb.append(String.format("(%d,%d,%d:q=%d) ", ox, by * sz, oz, bs.quadCount));
+                        }
+                    }
+                    LOGGER.info("[ClinicalDiag] {} lod0 pending={} resident={} coveringBricks={} [{}]",
+                            patch.name(), octreeManager.getPendingCount(), octreeManager.getResidentCount(), bMatch, sb);
+                }
                 pendingScreenshotName = "sem_" + patch.name() + "_" + mode + "_lod" + semStepIdx + ".png";
                 semStepStart = semTick + 10000;
             } else if (semStepStart > semTick && pendingScreenshotName == null) {
@@ -814,6 +852,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
             }
         } else {
             if (elapsed == 1) {
+                semRealLoadedTick = -1;
                 dev.schniti.lodseedgen.render.IrisDhPipelineBridge.clearClinicalClipBox();
                 dev.schniti.lodseedgen.render.IrisDhPipelineBridge.setRenderSuppressedForReference(true);
                 client.options.fov().set(fov);
@@ -821,12 +860,22 @@ public final class LodSeedGenClient implements ClientModInitializer {
             }
             int c0x = patch.minX() >> 4, c0z = patch.minZ() >> 4;
             int c1x = (patch.maxX() - 1) >> 4, c1z = (patch.maxZ() - 1) >> 4;
-            boolean loaded = client.level != null
-                    && client.level.getChunkSource().hasChunk(c0x, c0z)
-                    && client.level.getChunkSource().hasChunk(c1x, c1z);
-            int minWait = (semModeIdx == 0) ? 80 : 120;
-            if (elapsed >= minWait && (loaded || elapsed >= 210) && pendingScreenshotName == null) {
-                LOGGER.info("[ClinicalSemantic] Captured REAL {} {} (fps={}, loaded={})", patch.name(), mode, client.getFps(), loaded);
+            boolean loaded = client.level != null;
+            if (loaded) {
+                for (int ckz = c0z - 1; ckz <= c1z + 1 && loaded; ckz++) {
+                    for (int ckx = c0x - 1; ckx <= c1x + 1 && loaded; ckx++) {
+                        if (!client.level.getChunkSource().hasChunk(ckx, ckz)) {
+                            loaded = false;
+                        }
+                    }
+                }
+            }
+            if (loaded && semRealLoadedTick < 0) {
+                semRealLoadedTick = semTick;
+            }
+            boolean meshed = (semRealLoadedTick >= 0 && (semTick - semRealLoadedTick) >= 40) || elapsed >= 180;
+            if (elapsed > 0 && meshed && pendingScreenshotName == null) {
+                LOGGER.info("[ClinicalSemantic] Captured REAL {} {} (fps={}, loaded={}, elapsed={}t)", patch.name(), mode, client.getFps(), loaded, elapsed);
                 pendingScreenshotName = "sem_" + patch.name() + "_" + mode + "_real.png";
                 semStepStart = semTick + 10000;
             } else if (semStepStart > semTick && pendingScreenshotName == null) {
@@ -1474,6 +1523,8 @@ public final class LodSeedGenClient implements ClientModInitializer {
         gpuNoiseExtractor.initGpuBuffer();
         gpuStructureExtractor = new GpuStructureStampExtractor();
         gpuStructureExtractor.initGpuBuffer();
+        gpuBiomeExtractor = new dev.schniti.lodseedgen.worldgen.GpuBiomeLutExtractor();
+        gpuBiomeExtractor.initGpuBuffer();
         Minecraft mcNow = Minecraft.getInstance();
         if (mcNow != null && mcNow.getSingleplayerServer() != null) {
             var sl = mcNow.getSingleplayerServer().overworld();
@@ -1481,6 +1532,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
             int pcx = (mcNow.player != null) ? ((int) mcNow.player.getX() >> 4) : 0;
             int pcz = (mcNow.player != null) ? ((int) mcNow.player.getZ() >> 4) : 0;
             gpuStructureExtractor.scanAndUpload(sl, pcx, pcz, 128);
+            gpuBiomeExtractor.extractAndUpload(sl, 0);
         }
 
         renderer = new UnifiedLodRenderer(meshShadersSupported);
@@ -1531,6 +1583,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
         if (colorBakery != null) colorBakery.close();
         if (gpuNoiseExtractor != null) gpuNoiseExtractor.close();
         if (gpuStructureExtractor != null) gpuStructureExtractor.close();
+        if (gpuBiomeExtractor != null) gpuBiomeExtractor.close();
         if (hiZCullingPipeline != null) hiZCullingPipeline.close();
         if (chunkHandoffMask != null) chunkHandoffMask.close();
         if (brickMetaTable != null) brickMetaTable.close();
@@ -1546,6 +1599,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
     public static GpuPagedQuadAllocator getQuadAllocator() { return quadAllocator; }
     public static QuantizedBrickPool getBrickPool() { return brickPool; }
     public static BrickMetaTable getBrickMetaTable() { return brickMetaTable; }
+    public static int getBiomeLutSsboId() { return (gpuBiomeExtractor != null) ? gpuBiomeExtractor.getBiomeSsboId() : 0; }
     public static HiZCullingPipeline getHiZCullingPipeline() { return hiZCullingPipeline; }
     public static UnifiedLodRenderer getRenderer() { return renderer; }
     public static DefaultBlockColorBakery getColorBakery() { return colorBakery; }
