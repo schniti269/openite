@@ -849,20 +849,21 @@ public final class IrisDhPipelineBridge {
                                 texRgb = textureLod(uLodBlockAtlas, atlasUv, 0.0).rgb;
                             }
                             if (isGrassSide) {
-                                // Top 22% of grass block side gets green grass lip; lower 78% is warm MC dirt!
+                                // Top 22% of grass block side gets exact MC Plains #91BD59 lip; lower 78% is warm MC dirt!
                                 if (tileUv.y < 0.22) {
-                                    vec3 grassTint = (vLodMatId == 20u) ? vec3(0.45, 0.62, 0.32) : vec3(0.55, 0.80, 0.34);
-                                    adjusted_color = clamp(texRgb * grassTint * 1.15, 0.0, 1.0);
+                                    vec3 grassTint = (vLodMatId == 20u) ? vec3(0.45, 0.62, 0.32) : vec3(0.569, 0.741, 0.349);
+                                    adjusted_color = clamp(texRgb * grassTint * 1.12, 0.0, 1.0);
                                 } else {
-                                    adjusted_color = clamp(texRgb * 0.92, 0.0, 1.0);
+                                    adjusted_color = clamp(texRgb * 1.04, 0.0, 1.0);
                                 }
                             } else if (vLodMatId == 2u) {
-                                float micro = 0.94 + 0.12 * fract(sin(dot(floor(vLodWorldPos.xz), vec2(12.9898, 78.233))) * 43758.5453);
-                                adjusted_color = clamp(texRgb * vec3(0.55, 0.80, 0.34) * micro, 0.0, 1.0);
+                                float micro = 0.96 + 0.08 * fract(sin(dot(floor(vLodWorldPos.xz), vec2(12.9898, 78.233))) * 43758.5453);
+                                // Exact MC Plains biome grass tint #91BD59 (eliminates neon-green purple diff vs real chunks!)
+                                adjusted_color = clamp(texRgb * vec3(0.569, 0.741, 0.349) * micro, 0.0, 1.0);
                             } else if (vLodMatId == 20u) {
                                 adjusted_color = clamp(texRgb * vec3(0.45, 0.62, 0.32), 0.0, 1.0);
                             } else if (vLodMatId == 5u) {
-                                adjusted_color = clamp(texRgb * vec3(0.96, 0.94, 0.88), 0.0, 1.0);
+                                adjusted_color = clamp(texRgb * vec3(0.98, 0.96, 0.90), 0.0, 1.0);
                             } else if (vLodMatId == 3u) {
                                 adjusted_color = clamp(texRgb * vec3(0.92, 0.95, 0.98), 0.0, 1.0);
                             } else if (vLodMatId == 16u || vLodMatId == 17u || vLodMatId == 18u) {
@@ -870,15 +871,15 @@ public final class IrisDhPipelineBridge {
                             } else if (vLodMatId == 24u) {
                                 adjusted_color = clamp(texRgb * vec3(0.32, 0.56, 0.28), 0.0, 1.0);
                             } else {
-                                adjusted_color = clamp(texRgb * 0.88, 0.0, 1.0);
+                                adjusted_color = clamp(texRgb * 0.96, 0.0, 1.0);
                             }
-                            // Apply gentle valley/slope relief and clamp strictly to [0,1] so bright snow never wraps in pack_unorm_2x8!
-                            adjusted_color = clamp(adjusted_color * mix(0.74, 1.02, vLodSkyLight), 0.0, 1.0);
+                            // Gentle sun-independent valley AO only — let Photon's real sun/normal lighting do directional shading!
+                            adjusted_color = clamp(adjusted_color * mix(0.88, 1.0, vLodSkyLight), 0.0, 1.0);
                         }
                         gbuffer_data_0.x = pack_unorm_2x8(adjusted_color.rg)""";
                 frag = gbuf0Matcher.replaceFirst(Matcher.quoteReplacement(atlasOverride));
                 frag = frag.replace("gbuffer_data_0.w = pack_unorm_2x8(light_levels);",
-                        "gbuffer_data_0.w = pack_unorm_2x8(vec2(0.0, mix(0.84, 1.0, vLodSkyLight)));");
+                        "gbuffer_data_0.w = pack_unorm_2x8(vec2(0.0, mix(0.92, 1.0, vLodSkyLight)));");
             }
         } else {
             frag = frag.replace("gbuffer_data.w = pack_unorm_2x8(dither_8bit(light_levels, 0.5));",

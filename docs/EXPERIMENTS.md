@@ -50,5 +50,17 @@ Strict scientific discipline: **Hypothesis → Single Experiment → Measure (`C
 - **Diff Heatmap Discovery (`clinical_diff_close_lod0.png`):** Foregrounds match real MC to `~3/255` (confirming locked-sun harness); remaining LOD pixel error is dominated by (1) hardcoded afternoon sun in `lod_terrain.comp` fighting Photon's `time=4000` morning sun (double-darkening cliffs by 26%) and (2) neon-green grass tint (`0.55, 0.80, 0.34`) vs MC's `#91BD59` (`0.57, 0.74, 0.35`).
 - **Decision:** **KEEP** (`ChunkLoss` & `SurfaceMat Match` massively improved).
 
+---
+
+## Iteration 62 — Sun-Independent Valley AO + Exact MC Plains `#91BD59` Grass & Warm Dirt Albedo
+- **Hypothesis:** Removing the hardcoded afternoon sun direction from `lod_terrain.comp` (which fought Photon's `time=4000` morning sun) and matching MC's exact `#91BD59` Plains grass tint + warm dirt side albedo will reduce Clinical Island Pixel MAE across all LODs.
+- **Measured Result:**
+  - Close `LOD 0`: `39.02 -> 38.69 / 255` (`12.44 -> 12.64 dB`)
+  - Close `LOD 1`: `38.19 -> 36.34 / 255` (`12.62 -> 13.01 dB`)
+  - Dist `LOD 0`: `21.60 -> 20.56 / 255` (`15.46 -> 15.84 dB`)
+  - Dist `LOD 1`: `20.70 -> 20.60 / 255` (`15.72 -> 15.89 dB`)
+- **Decision:** **KEEP** (Consistent improvement across close & distance clinical captures; zero regressions).
+
+
 
 

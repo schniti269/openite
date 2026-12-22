@@ -398,27 +398,18 @@ void main() {
         }
     }
 
-    // Analytic Directional Sun Slope Shadow + Valley/Canopy AO from shared heightfield sSurfaceY!
-    // Gives distant mountains, cliffs, canyons, forests, and villages deep 3D shadows & relief in 0.00 ms extra!
+    // Sun-independent Valley AO from shared heightfield sSurfaceY!
+    // Lets Photon's real-time dynamic sun & normal lighting shade hills identically to real MC chunks at ANY time of day
+    // (no hardcoded sun vector fighting Photon's morning/afternoon sun!).
     uint colSkyLight = 15u;
     if (uDimensionType == 0) {
         uint lxL = (loc.x > 0u) ? (loc.x - 1u) : 0u;
         uint lxR = (loc.x < 15u) ? (loc.x + 1u) : 15u;
         uint lzD = (loc.z > 0u) ? (loc.z - 1u) : 0u;
         uint lzU = (loc.z < 15u) ? (loc.z + 1u) : 15u;
-        float spanX = max(1.0, float(lxR - lxL) * float(uVoxelStep));
-        float spanZ = max(1.0, float(lzU - lzD) * float(uVoxelStep));
-        float dhdx = (sSurfaceY[lxR][loc.z] - sSurfaceY[lxL][loc.z]) / spanX;
-        float dhdz = (sSurfaceY[loc.x][lzU] - sSurfaceY[loc.x][lzD]) / spanZ;
-        vec3 slopeN = normalize(vec3(-dhdx, 1.0, -dhdz));
-        // Sun direction matching Minecraft/Photon afternoon sun -> darkens leeward cliffs & valleys!
-        float sunDot = dot(slopeN, normalize(vec3(0.55, 0.72, -0.42)));
         float avgNb = 0.25 * (sSurfaceY[lxL][loc.z] + sSurfaceY[lxR][loc.z] + sSurfaceY[loc.x][lzD] + sSurfaceY[loc.x][lzU]);
-        float valleyAO = clamp(1.0 - max(0.0, avgNb - surfaceY) * 0.045, 0.62, 1.0);
-        float shade = clamp((0.55 + 0.55 * sunDot) * valleyAO, 0.42, 1.0);
-        // Quantize to 4 clean shadow bands (15=sunlit, 13=mid-slope, 11=leeward cliff, 8=deep shadow)
-        // so flat plains greedy-merge into 1 quad (zero 4096-quad overflow, 2x faster meshing!)
-        colSkyLight = (shade > 0.88) ? 15u : ((shade > 0.72) ? 13u : ((shade > 0.56) ? 11u : 8u));
+        float valleyAO = clamp(1.0 - max(0.0, avgNb - surfaceY) * 0.04, 0.78, 1.0);
+        colSkyLight = (valleyAO > 0.94) ? 15u : ((valleyAO > 0.86) ? 14u : 13u);
     }
 
     // Fast 8x8 tile empty/solid skip: eliminates 100% of GDDR6 voxel writes AND mesher reads
