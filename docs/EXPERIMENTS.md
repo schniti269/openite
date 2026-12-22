@@ -116,6 +116,18 @@ Strict scientific discipline: **Hypothesis → Single Experiment → Measure (`C
   - `MountainSnow` (`close`, `LOD 0..3`): `FLIP=0.0665 -> 0.0835`, `MAE=19.46 -> 25.79/255` | **`Tree=16.4% -> 18.9%` (Bright Green)**, `Geo=12.3%`, `Clutter=2.2%`, **`Shade=0.0%`**
 - **Decision:** **KEEP** (Part 1 verification harness complete & pushed; largest detail deficits are now quantitatively pinpointed: `Tree=16.4–22.8%` and `Clutter=7.9–16.2%`!).
 
+---
+
+## Iteration 70 — Surface Clutter & Flora Pass (`Clutter` = Lime Yellow: Tall Grass, Wildflowers, Pumpkins)
+- **Hypothesis:** Adding a zero-voxel-loop Phase 3d Surface Clutter & Flora pass inside `lod_heightfield_fused.comp` (emitting 2-quad crossed-X double-sided diagonal cutouts for `short_grass`, `dandelion`, `poppy` + 3-face `pumpkin` blocks at `LOD 0` & `LOD 1` with real MC texture-atlas alpha cutout `discard < 0.35`) will slash `Clutter` semantic loss and `ForestVillage` Pixel MAE without regressing our 5× GPU throughput targets (`>= 1.25M / 3M / 5M+ ch/s`).
+- **Measured Result (`-PsemanticBench=true` + Full-Horizon Speed Guardrail):**
+  - `ForestVillage` (`close`, `LOD 0`): `FLIP 0.0718 -> 0.0689`, `PixelMAE 22.66 -> 21.86 / 255`
+  - `ForestVillage` (`dist`, `LOD 0`): `FLIP 0.1121 -> 0.1011`, **`PixelMAE 35.63 -> 31.96 / 255` (-3.67 MAE!)**, **`Clutter 15.7% -> 13.1%`**
+  - `ForestVillage` (`dist`, `LOD 1`): `FLIP 0.1162 -> 0.1032`, **`PixelMAE 36.99 -> 32.00 / 255` (-4.99 MAE!)**, **`Clutter 16.2% -> 14.0%`**
+  - `CoastBay` (`close`, `LOD 0`): `FLIP 0.0545 -> 0.0527`, `PixelMAE 14.84 -> 14.47 / 255`, `Clutter 9.2% -> 8.8%`
+  - **Speed Guardrails:** `LOD 0 = 1,304,347 ch/s (0.59 ms)` | `LOD 1 = 5,025,125 ch/s (0.61 ms)` | `LOD 2 = 17,130,620 ch/s (0.48 ms)` | `1M-block Panorama = 173–174 FPS`, zero GL errors!
+- **Decision:** **KEEP** (Massive `-3.67` to `-4.99` MAE drop on grassy meadows with zero throughput regression). Next: **Iteration 71 — Shaped Multi-Species 3D Trees + 2D Crossed-Quad Impostors** targeting `MountainSnow Tree=16.4–22.8%`!
+
 
 
 

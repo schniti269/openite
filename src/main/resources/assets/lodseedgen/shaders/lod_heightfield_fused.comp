@@ -378,6 +378,35 @@ void main() {
                 emitQuadFused(5u, 1u, min(h, 32u), uvec3(cx, uint(ly + 1 - int(min(h, 32u))), z), v, uQuadBaseOffset, uQuadCapacity);
             }
         }
+
+        // 3d. Surface Clutter & Flora Pass (LOD 0 & LOD 1): 2-quad crossed tall grass, wildflowers, and pumpkins!
+        // Emits directly on top of grass blocks with zero 3D voxel loop overhead (preserves 1M+/3M+ ch/s!).
+        if (uVoxelStep <= 2) {
+            for (uint cx = 0u; cx < 32u; cx++) {
+                int ly = sLocalY[cx][z];
+                if (ly < 0 || ly >= 31) continue;
+                uint v = sTopVoxel[cx][z];
+                uint mId = v & 0xFFFFu;
+                if (mId != 2u && mId != 20u) continue;
+                vec2 wXZ = vec2(uBrickOrigin.xz) + vec2(float(cx), float(z)) * float(uVoxelStep);
+                float ch = hash21(wXZ, uWorldSeed + 4441);
+                if (ch < 0.34) {
+                    uint grassVox = packVoxel(25u, (v >> 16u) & 0xFFu, 1u);
+                    emitQuadFused(2u, 1u, 1u, uvec3(cx, uint(ly + 1), z), grassVox, uQuadBaseOffset, uQuadCapacity);
+                    emitQuadFused(4u, 1u, 1u, uvec3(cx, uint(ly + 1), z), grassVox, uQuadBaseOffset, uQuadCapacity);
+                } else if (ch < 0.37) {
+                    uint flMat = (ch < 0.355) ? 26u : 27u;
+                    uint flVox = packVoxel(flMat, (v >> 16u) & 0xFFu, 1u);
+                    emitQuadFused(2u, 1u, 1u, uvec3(cx, uint(ly + 1), z), flVox, uQuadBaseOffset, uQuadCapacity);
+                    emitQuadFused(4u, 1u, 1u, uvec3(cx, uint(ly + 1), z), flVox, uQuadBaseOffset, uQuadCapacity);
+                } else if (ch < 0.373 && uVoxelStep == 1) {
+                    uint pVox = packVoxel(28u, (v >> 16u) & 0xFFu, 1u);
+                    emitQuadFused(1u, 1u, 1u, uvec3(cx, uint(ly + 1), z), pVox, uQuadBaseOffset, uQuadCapacity);
+                    emitQuadFused(2u, 1u, 1u, uvec3(cx, uint(ly + 1), z), pVox, uQuadBaseOffset, uQuadCapacity);
+                    emitQuadFused(4u, 1u, 1u, uvec3(cx, uint(ly + 1), z), pVox, uQuadBaseOffset, uQuadCapacity);
+                }
+            }
+        }
     }
 
     barrier();

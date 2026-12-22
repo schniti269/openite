@@ -121,6 +121,11 @@ public final class DefaultBlockColorBakery implements BlockColorBakery, AutoClos
                 putSprite(uvs, atlas, 22, "block/oak_planks");
                 putSprite(uvs, atlas, 23, "block/cobblestone");
                 putSprite(uvs, atlas, 24, "block/kelp");
+                putSprite(uvs, atlas, 25, "block/short_grass");
+                putSprite(uvs, atlas, 26, "block/dandelion");
+                putSprite(uvs, atlas, 27, "block/poppy");
+                putSprite(uvs, atlas, 28, "block/pumpkin_side");
+                putSprite(uvs, atlas, 29, "block/birch_log");
                 LodSeedGenClient.LOGGER.info("Baked real Minecraft block atlas UVs (atlas glId={})", blockAtlasGlId);
             }
         } catch (Throwable t) {

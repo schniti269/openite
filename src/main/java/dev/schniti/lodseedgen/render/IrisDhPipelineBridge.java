@@ -444,7 +444,8 @@ public final class IrisDhPipelineBridge {
 
             GL11.glEnable(GL11.GL_DEPTH_TEST);
             GL11.glDepthFunc(reverseZ ? GL11.GL_GEQUAL : GL11.GL_LEQUAL);
-            GL11.glEnable(GL11.GL_CULL_FACE);
+            // Disable backface culling so 2-quad crossed flora/clutter (grass blades, flowers) render 360-deg double-sided!
+            GL11.glDisable(GL11.GL_CULL_FACE);
             GL20.glUseProgram(pass.programId);
             BlendModeOverride.restore();
 
@@ -656,12 +657,17 @@ public final class IrisDhPipelineBridge {
                 out vec3 vLodTintColor;
                 out float vLodSkyLight;
 
-                vec3 lodExpandCorner(uint face, uvec3 pos, uvec2 sz, uint corner) {
+                vec3 lodExpandCorner(uint face, uvec3 pos, uvec2 sz, uint corner, uint matId) {
                     float cu = float((corner == 1u || corner == 2u) ? 1u : 0u);
                     float cv = float((corner == 2u || corner == 3u) ? 1u : 0u);
                     float w = float(sz.x);
                     float h = float(sz.y);
                     vec3 p = vec3(pos);
+                    // Crossed-quad plant geometry (short_grass=25, dandelion=26, poppy=27) matching real MC cross models!
+                    if (matId == 25u || matId == 26u || matId == 27u) {
+                        if (face == 2u) return p + vec3(0.15 + 0.70 * cu, cv * 0.85, 0.15 + 0.70 * cu);
+                        if (face == 4u) return p + vec3(0.85 - 0.70 * cu, cv * 0.85, 0.15 + 0.70 * cu);
+                    }
                     if (face == 0u) return p + vec3(cu * w, 0.0, cv * h);
                     if (face == 1u) return p + vec3(cu * w, 1.0, (1.0 - cv) * h);
                     if (face == 2u) return p + vec3((1.0 - cu) * w, cv * h, 0.0);
@@ -717,7 +723,7 @@ public final class IrisDhPipelineBridge {
                     uint light = (hi >> 21u) & 255u;
 
                     float scale = float(1 << b.originAndLod.w);
-                    vec3 localPos = lodExpandCorner(face, lpos, sz, corner) * scale;
+                    vec3 localPos = lodExpandCorner(face, lpos, sz, corner, matId) * scale;
                     vec3 worldPos = vec3(b.originAndLod.xyz) + localPos;
                     // Keep ocean water top surface 100% flush with MC fluid height (62 + 8/9 = 62.8889) across ALL LOD rings!
                     if (matId == 4u && face == 1u) {
@@ -734,7 +740,7 @@ public final class IrisDhPipelineBridge {
                     uint tintFlags = (m.y >> 8u) & 0xFFu;
 
                     _vert_position = worldPos - uLodCameraPos;
-                    _vert_normal = LOD_FACE_NORMALS[min(face, 5u)];
+                    _vert_normal = (matId == 25u || matId == 26u || matId == 27u) ? vec3(0.0, 1.0, 0.0) : LOD_FACE_NORMALS[min(face, 5u)];
                     dhMaterialId = lodMapDhMaterial(matId);
                     _vert_tex_light_coord = vec2(0.5 / 16.0, 15.5 / 16.0);
                     vec3 vertRgb = (matId == 4u) ? (albedo.rgb * 0.69) : albedo.rgb;
@@ -840,7 +846,7 @@ public final class IrisDhPipelineBridge {
                         } else if (uLodDebugHighlight == 2) {
                             adjusted_color = vec3(1.0, 0.96, 0.0);
                         } else {
-                            // Grass blocks (matId 2/20) have green top (face<=1) and brown dirt+grass-lip vertical sides (face>=2)!
+                            bool isClutter = (vLodMatId == 25u || vLodMatId == 26u || vLodMatId == 27u);
                             bool isGrassSide = ((vLodMatId == 2u || vLodMatId == 20u) && vLodFace >= 2u);
                             uint sampleMat = isGrassSide ? 10u : vLodMatId;
                             vec4 uvRect = lodMatUvs[min(sampleMat, 1023u)];
@@ -850,9 +856,19 @@ public final class IrisDhPipelineBridge {
                                                             : vec2(fract(vLodWorldPos.z), 1.0 - fract(vLodWorldPos.y)));
                             if (uvRect.z > 0.00001 && uvRect.w > 0.00001) {
                                 vec2 atlasUv = uvRect.xy + (0.04 + 0.92 * tileUv) * uvRect.zw;
-                                texRgb = textureLod(uLodBlockAtlas, atlasUv, 0.0).rgb;
+                                vec4 texSample = textureLod(uLodBlockAtlas, atlasUv, 0.0);
+                                if (isClutter && texSample.a < 0.35) {
+                                    discard;
+                                }
+                                texRgb = texSample.rgb;
+                            } else if (isClutter) {
+                                discard;
                             }
-                            if (isGrassSide) {
+                            if (vLodMatId == 25u) {
+                                adjusted_color = clamp(texRgb * vec3(0.569, 0.741, 0.349) * 0.92, 0.0, 1.0);
+                            } else if (vLodMatId == 26u || vLodMatId == 27u || vLodMatId == 28u) {
+                                adjusted_color = clamp(texRgb * 0.96, 0.0, 1.0);
+                            } else if (isGrassSide) {
                                 // Top 22% of grass block side gets exact MC Plains #91BD59 lip; lower 78% is warm MC dirt!
                                 if (tileUv.y < 0.22) {
                                     vec3 grassTint = (vLodMatId == 20u) ? vec3(0.45, 0.62, 0.32) : vec3(0.569, 0.741, 0.349);
