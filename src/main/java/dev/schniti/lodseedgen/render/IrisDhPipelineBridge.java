@@ -65,6 +65,7 @@ public final class IrisDhPipelineBridge {
     private static volatile boolean renderedIntoIrisThisFrame = false;
     private static volatile boolean renderSuppressedForReference = false;
     private static int lastCulledBrickCount = 0;
+    private static int waterFramesRendered = 0;
     private static double lastCullMs = 0.0;
     private static double lastOpaqueDrawMs = 0.0;
     private static double lastWaterDrawMs = 0.0;
@@ -341,6 +342,29 @@ public final class IrisDhPipelineBridge {
         drawPass(pipeline, bundle.water, false, rt.width, rt.height, lastCulledBrickCount,
                 renderer, culler, metaTable, quadAlloc, bakery);
         lastWaterDrawMs = (System.nanoTime() - tW) / 1_000_000.0;
+
+        waterFramesRendered++;
+        if (waterFramesRendered == 35 && rt.width > 16 && rt.height > 16) {
+            float[] skyOp = new float[1], skyFu = new float[1], midOp = new float[1], midFu = new float[1];
+            GL45.glGetTextureSubImage(sharedDepthTexOpaque, 0, rt.width / 2, rt.height - 10, 0, 1, 1, 1, GL11.GL_DEPTH_COMPONENT, GL11.GL_FLOAT, skyOp);
+            GL45.glGetTextureSubImage(sharedDepthTexFull, 0, rt.width / 2, rt.height - 10, 0, 1, 1, 1, GL11.GL_DEPTH_COMPONENT, GL11.GL_FLOAT, skyFu);
+            GL45.glGetTextureSubImage(sharedDepthTexOpaque, 0, rt.width / 2, (rt.height * 65) / 100, 0, 1, 1, 1, GL11.GL_DEPTH_COMPONENT, GL11.GL_FLOAT, midOp);
+            GL45.glGetTextureSubImage(sharedDepthTexFull, 0, rt.width / 2, (rt.height * 65) / 100, 0, 1, 1, 1, GL11.GL_DEPTH_COMPONENT, GL11.GL_FLOAT, midFu);
+            Matrix4f invP = new Matrix4f(DHCompat.getProjection()).invert();
+            Vector4f wV = new Vector4f(0.0f, 0.3f, midFu[0] * 2.0f - 1.0f, 1.0f).mul(invP);
+            Vector4f sV = new Vector4f(0.0f, 0.3f, midOp[0] * 2.0f - 1.0f, 1.0f).mul(invP);
+            float wDist = (wV.w != 0.0f) ? (-wV.z / wV.w) : -1.0f;
+            float sDist = (sV.w != 0.0f) ? (-sV.z / sV.w) : -1.0f;
+            int locDhP = GL20.glGetUniformLocation(bundle.water.programId, "dhProjection");
+            float[] uniDhP = new float[16];
+            if (locDhP >= 0) GL20.glGetUniformfv(bundle.water.programId, locDhP, uniDhP);
+            int clipModeNow = GL11.glGetInteger(GL45.GL_CLIP_DEPTH_MODE);
+            LodSeedGenClient.LOGGER.info(
+                    "DH Depth Probe (frame 35) -> sky(op={}, fu={}), ocean65%(op={}, fu={}), waterDist={}m, seabedDist={}m, layerDist={}m, near={}, far={}, uniDhP[10,14]=({},{}), clipMode={}",
+                    skyOp[0], skyFu[0], midOp[0], midFu[0],
+                    String.format("%.1f", wDist), String.format("%.1f", sDist), String.format("%.1f", sDist - wDist),
+                    getNearPlane(), getFarPlane(), String.format("%.5f", uniDhP[10]), String.format("%.2f", uniDhP[14]), clipModeNow);
+        }
     }
 
     private static void drawPass(
@@ -384,9 +408,9 @@ public final class IrisDhPipelineBridge {
 
             pass.framebuffer.bind();
             GL11.glViewport(0, 0, width, height);
-            GL45.glClipControl(GL45.GL_LOWER_LEFT, GL45.GL_NEGATIVE_ONE_TO_ONE);
+            GL45.glClipControl(GL45.GL_LOWER_LEFT, reverseZ ? GL45.GL_ZERO_TO_ONE : GL45.GL_NEGATIVE_ONE_TO_ONE);
             if (clearDepth) {
-                GL11.glClearDepth(1.0);
+                GL11.glClearDepth(reverseZ ? 0.0 : 1.0);
                 GL11.glDepthMask(true);
                 GL11.glClear(GL11.GL_DEPTH_BUFFER_BIT);
             } else {
@@ -394,7 +418,7 @@ public final class IrisDhPipelineBridge {
             }
 
             GL11.glEnable(GL11.GL_DEPTH_TEST);
-            GL11.glDepthFunc(GL11.GL_LEQUAL);
+            GL11.glDepthFunc(reverseZ ? GL11.GL_GEQUAL : GL11.GL_LEQUAL);
             GL11.glEnable(GL11.GL_CULL_FACE);
             GL20.glUseProgram(pass.programId);
             BlendModeOverride.restore();
@@ -404,7 +428,8 @@ public final class IrisDhPipelineBridge {
             if (clearDepth) {
                 GL11.glDisable(GL11.GL_BLEND);
             } else {
-                GL11.glBlendFunc(GL11.GL_SRC_ALPHA, GL11.GL_ONE_MINUS_SRC_ALPHA);
+                // Photon shaders.properties: blend.dh_water.colortex0 = ONE ONE_MINUS_SRC_ALPHA
+                GL11.glBlendFunc(GL11.GL_ONE, GL11.GL_ONE_MINUS_SRC_ALPHA);
                 GL30.glEnablei(GL11.GL_BLEND, 0);
                 GL30.glDisablei(GL11.GL_BLEND, 1);
             }
@@ -451,6 +476,7 @@ public final class IrisDhPipelineBridge {
                 GL20.glUniform1i(pass.locBlockAtlas, ATLAS_TEXTURE_UNIT);
             }
 
+            GL45.glClipControl(GL45.GL_LOWER_LEFT, reverseZ ? GL45.GL_ZERO_TO_ONE : GL45.GL_NEGATIVE_ONE_TO_ONE);
             GL30.glBindVertexArray(renderer.getEmptyVaoId());
             GL46.glBindBuffer(GL46.GL_DRAW_INDIRECT_BUFFER, culler.getIndirectPathBSsbo());
             GL46.glMultiDrawElementsIndirect(GL11.GL_TRIANGLES, GL11.GL_UNSIGNED_INT, 0L, brickCount, 20);
@@ -754,7 +780,7 @@ public final class IrisDhPipelineBridge {
                             } else if (vLodMatId == 20u) {
                                 adjusted_color = clamp(texRgb * vec3(0.45, 0.62, 0.32), 0.0, 1.0);
                             } else if (vLodMatId == 5u) {
-                                adjusted_color = clamp(texRgb * vec3(0.72, 0.70, 0.66), 0.0, 1.0);
+                                adjusted_color = clamp(texRgb * vec3(0.96, 0.94, 0.88), 0.0, 1.0);
                             } else if (vLodMatId == 3u) {
                                 adjusted_color = vec3(0.86, 0.89, 0.92);
                             } else if (vLodMatId == 16u || vLodMatId == 17u || vLodMatId == 18u) {

@@ -190,7 +190,7 @@ void main() {
         if (noiseMeta[32].x != 0) {
             // 100% MOD-AGNOSTIC GPU-COMPILED LIVE NOISE ROUTER (Flat Topological SSA: 160 octaves ONCE per column!)
             evalCompiledColumn(worldXZ, surfaceY, temp, humidity);
-            surfaceY = clamp(surfaceY, -32.0, 256.0);
+            surfaceY = clamp(surfaceY, 2.0, 256.0);
         } else {
             continents = fbm2D(worldXZ * 0.00045, uWorldSeed);
             surfaceY   = clamp(60.0 + continents * 52.0, 28.0, 118.0);
@@ -221,14 +221,14 @@ void main() {
 #endif
     }
 
-    // Biome-accurate forest canopies ONLY in forested biomes (humidity > 0.08, strictly inland above sea level!)
+    // Biome-accurate forest canopies on land above beach level (temperate & humid biomes)
     float canopyTopY = surfaceY;
     uint treeMat = 0u;
-    if (uDimensionType == 0 && surfaceY > seaLevel + 2.0 && surfaceY < 104.0 && humidity > 0.08 && temp > -0.45 && temp < 0.55) {
-        float treeNoise = hash21(floor(worldXZ / max(5.0, float(uVoxelStep))), uWorldSeed + 991);
-        if (treeNoise > 0.62) {
+    if (uDimensionType == 0 && surfaceY > seaLevel + 1.5 && surfaceY < 112.0 && humidity > -0.15 && temp > -0.50 && temp < 0.68) {
+        float treeNoise = hash21(floor(worldXZ / max(4.0, float(uVoxelStep))), uWorldSeed + 991);
+        if (treeNoise > 0.56) {
             canopyTopY = surfaceY + max(float(uVoxelStep), 4.0 + treeNoise * 3.0);
-            treeMat = (temp < -0.15) ? 17u : ((temp > 0.20) ? 18u : 16u);
+            treeMat = (temp < -0.15) ? 17u : ((temp > 0.25) ? 18u : 16u);
         }
     }
 

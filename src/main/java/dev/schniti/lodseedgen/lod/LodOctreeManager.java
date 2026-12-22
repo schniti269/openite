@@ -87,9 +87,9 @@ public final class LodOctreeManager {
             int centerBx = Math.floorDiv((int) Math.floor(camX), brickWorldSize);
             int centerBz = Math.floorDiv((int) Math.floor(camZ), brickWorldSize);
 
-            // Cover BOTH sea level (Y=62) AND surface hills (Y=64..127) at LOD 0 and LOD 1!
-            // Eliminates both the 32c..60c empty ring and mountain-peak holes above Y=95.
-            int minBy = (lod == 0) ? 1 : 0;
+            // Cover ocean seabed (Y=0..31, by=0), sea level (Y=32..63, by=1), AND surface hills (Y=64..127, by=2..3)!
+            // Ensures dhDepthTex1 always has real seabed depth under dh_water (fixes 24km void layerDist!).
+            int minBy = 0;
             int maxBy = (lod == 0) ? 3 : (lod == 1 ? 1 : 0);
 
             for (int dz = -outerBricks; dz <= outerBricks; dz++) {
