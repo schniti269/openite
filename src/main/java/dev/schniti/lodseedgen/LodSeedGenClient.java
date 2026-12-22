@@ -423,9 +423,15 @@ public final class LodSeedGenClient implements ClientModInitializer {
 
         long[] genKeys = new long[MAX_BRICKS_DISPATCH_PER_FRAME];
         int[] genSlots = new int[MAX_BRICKS_DISPATCH_PER_FRAME];
+        long[] fusedKeys = new long[MAX_BRICKS_DISPATCH_PER_FRAME];
+        int[] fusedSlots = new int[MAX_BRICKS_DISPATCH_PER_FRAME];
+        int fusedCount = 0;
         int curQ = GPU_GEN_QUERIES[gpuQueryIdx];
         long tGenStart = System.nanoTime();
         long batchWorldChunks = 0L;
+        boolean canFuse = (dimType == 0) && computePipeline.isFusedKernelReady();
+        boolean queryStarted = false;
+
         for (int i = 0; i < MAX_BRICKS_DISPATCH_PER_FRAME; i++) {
             Long nextKey = octreeManager.pollNextGenTask();
             if (nextKey == null) {
@@ -435,21 +441,32 @@ public final class LodSeedGenClient implements ClientModInitializer {
             if (slot < 0) {
                 break;
             }
-            if (dispatched == 0) {
-                GL46.glBeginQuery(org.lwjgl.opengl.GL33.GL_TIME_ELAPSED, curQ);
-                computePipeline.beginTerrainBatch(noiseSsbo, structSsbo);
-            }
-            // Use batch index `dispatched` (0..127) as scratchSlot so parallel bricks NEVER collide in the 128-slot ring!
-            computePipeline.dispatchBrickGeneration(nextKey, dispatched, activeWorldSeed, dimType, noiseSsbo, structSsbo);
             int lod = dev.schniti.lodseedgen.lod.LodNodeKey.unpackLod(nextKey);
             batchWorldChunks += (4L << (Math.min(lod, 10) * 2));
-            genKeys[dispatched] = nextKey;
-            genSlots[dispatched] = slot;
-            dispatched++;
+            if (canFuse && lod >= 0) {
+                fusedKeys[fusedCount] = nextKey;
+                fusedSlots[fusedCount] = slot;
+                fusedCount++;
+            } else {
+                if (!queryStarted) {
+                    GL46.glBeginQuery(org.lwjgl.opengl.GL33.GL_TIME_ELAPSED, curQ);
+                    queryStarted = true;
+                }
+                if (dispatched == 0) {
+                    computePipeline.beginTerrainBatch(noiseSsbo, structSsbo);
+                }
+                computePipeline.dispatchBrickGeneration(nextKey, dispatched, activeWorldSeed, dimType, noiseSsbo, structSsbo);
+                genKeys[dispatched] = nextKey;
+                genSlots[dispatched] = slot;
+                dispatched++;
+            }
         }
 
-        if (dispatched > 0) {
-            // Upload brick metadata before starting the mesher compute wave (zero host->GPU stalls between dispatches!)
+        if (dispatched > 0 || fusedCount > 0) {
+            if (!queryStarted) {
+                GL46.glBeginQuery(org.lwjgl.opengl.GL33.GL_TIME_ELAPSED, curQ);
+                queryStarted = true;
+            }
             long nowMs = System.currentTimeMillis();
             for (int i = 0; i < dispatched; i++) {
                 BrickState state = octreeManager.getBrickState(genKeys[i]);
@@ -461,15 +478,39 @@ public final class LodSeedGenClient implements ClientModInitializer {
                     brickMetaTable.uploadBrick(genSlots[i], state, true);
                 }
             }
-            // Single barrier for all terrain dispatches (eliminates 127 redundant stalls/frame!)
-            computePipeline.insertBarrier();
-            computePipeline.beginMesherBatch(quadAllocator.getQuadPoolSsboId(), brickMetaTable.getSsboId());
-            for (int i = 0; i < dispatched; i++) {
-                computePipeline.dispatchGreedyMeshBatched(
-                        i,
-                        genSlots[i],
-                        genSlots[i] * UnifiedLodRenderer.MAX_QUADS_PER_BRICK,
-                        UnifiedLodRenderer.MAX_QUADS_PER_BRICK
+            for (int i = 0; i < fusedCount; i++) {
+                BrickState state = octreeManager.getBrickState(fusedKeys[i]);
+                if (state != null) {
+                    state.voxelSlot = fusedSlots[i];
+                    state.firstPageTableIndex = fusedSlots[i] * PAGES_PER_BRICK;
+                    state.quadCount = 0;
+                    state.tryPromote(BrickProvenance.SEEDGEN_TERRAIN, config.generationEpoch, nowMs);
+                    brickMetaTable.uploadBrick(fusedSlots[i], state, true);
+                }
+            }
+            if (dispatched > 0) {
+                computePipeline.insertBarrier();
+                computePipeline.beginMesherBatch(quadAllocator.getQuadPoolSsboId(), brickMetaTable.getSsboId());
+                for (int i = 0; i < dispatched; i++) {
+                    computePipeline.dispatchGreedyMeshBatched(
+                            i,
+                            genSlots[i],
+                            genSlots[i] * UnifiedLodRenderer.MAX_QUADS_PER_BRICK,
+                            UnifiedLodRenderer.MAX_QUADS_PER_BRICK
+                    );
+                }
+            }
+            if (fusedCount > 0) {
+                computePipeline.dispatchFusedBatchSingleCall(
+                        fusedKeys,
+                        fusedSlots,
+                        fusedCount,
+                        UnifiedLodRenderer.MAX_QUADS_PER_BRICK,
+                        activeWorldSeed,
+                        dimType,
+                        noiseSsbo,
+                        quadAllocator.getQuadPoolSsboId(),
+                        brickMetaTable.getSsboId()
                 );
             }
             computePipeline.insertBarrier();

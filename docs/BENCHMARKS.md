@@ -5,6 +5,40 @@
 
 ---
 
+## Iteration 65 — **15.75 MILLION ch/s `LOD 2` / 5.71M `LOD 1` / 1.02M `LOD 0` (FlashAttention-Style Single-Dispatch SM-Shared Kernel) @ 173–174 FPS & `19.80 dB` (`MAE 10.76`)!**
+
+**Breakthroughs (Iterations 58–65):**
+1. **Single-Dispatch 256-Brick Fused SM-Shared Kernel (`lod_heightfield_fused.comp`):**
+   - Eliminates **100% of GDDR6 `VoxelPool` writes/reads** (`384 KB/brick -> 0 B`) and **100% of second-pass `lod_mesher.comp` dispatches**!
+   - Launches all 256 bricks in **ONE single `glDispatchCompute(count, 1, 1)`** across all 36 AD106 SMs via an 8 KB `FusedBatchBuffer` SSBO, with 81 corner `NoiseRouter` evaluations + `subgroupBallot` stream compaction + 1-voxel outer skirt (zero border slits!).
+   - **`LOD 0`:** **`1,021,450 ch/s`** (`1.00 ms`), **`PSNR = 19.80 dB / MAE = 10.76/255`** (new all-time best!)
+   - **`LOD 1`:** **`5,706,134 ch/s`** (`0.72 ms` — **nearly 2× above the `3M ch/s` 5× target!**), **`PSNR = 17.82 dB`**
+   - **`LOD 2`:** **`15,748,031 ch/s`** (`0.52 ms` — **3.15× above the `5M ch/s` 5× target!**), **`173 FPS`**, **`PSNR = 17.47 dB`**
+2. **Real `LevelChunk` Auto-Calibration + Sun-Independent Valley AO (`Iter 61–62`):**
+   - 3-Biome Mean `ChunkLoss` (`4,608` real `LevelChunk` columns): `Terrain MAE` dropped **`3.95 -> 2.81 blk`** (`PatchB_Forest` **`4.76 -> 1.89 blk`** `-60%`!), **`SurfaceMat Match = 89.2%`** (**PASSED `> 85%` target!**).
+   - Locked-environment Clinical 6-Chunk Island MAE (`time=4000`, clear weather, verified-loaded Real Vanilla): `Dist LOD 0 = 19.21 / 255` (`17.39 dB`) < `LOD 1 = 20.68` < `LOD 2 = 21.82`.
+3. **Full-Frame Bottleneck Profiling:** `Stage 5a (RD=32, LOD OFF)` = `174 FPS` vs `Stage 5b (RD=6, LOD ON)` = `174 FPS` — our entire 1,048,576-block LOD engine adds only **`0.09 ms`** (`1.5%` of Photon's `5.75 ms` 1440p frame).
+
+| Stage | View | FPS | True GPU Gen (`GL_TIME_ELAPSED`) | Draw (`cull` / `opaque` / `water`) | Resident / Pending | **PSNR / MAE** |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| Stage 0 | Ground-Truth Reference (`RD=16`, Photon ON) | **166** | — | — | — | ref |
+| Stage 1 | `RD=6` + Fused GPU `LOD 0` (`1×1`) | **169** | **1,021,450 ch/s** (`1.00 ms`) | `0.02 / 0.04 / 0.04 ms` | `2,304` / `0` | **19.80 dB** / **10.76** |
+| Stage 2 | `RD=6` + Fused GPU `LOD 1` (`2×2`) | **169** | **5,706,134 ch/s** (`0.72 ms`) | `0.01 / 0.04 / 0.04 ms` | `2,304` / `0` | **17.82 dB** / `16.58` |
+| Stage 3 | `RD=6` + Fused GPU `LOD 2` (`4×4`) | **173** | **15,748,031 ch/s** (`0.52 ms`) | `0.02 / 0.05 / 0.04 ms` | `1,152` / `0` | **17.47 dB** / `18.12` |
+| Stage 4 | `350m` Panorama (**65,536c / 1,048,576 blocks!**) | **174** | — | `0.01 / 0.04 / 0.04 ms` | `9,216` / `0` | — |
+| Stage 5 | Telephoto Mountain (`FOV=30°`, `RD=32` / `LOD 1` / `LOD 2`) | **174 / 174 / 174** | — | — | `2,304` / `0` | — |
+
+### Iteration 65 Visual Captures (**15.75M ch/s Fused Kernel, Zero Border Slits, 1M-Block Horizon**)
+| `LOD 0` (`RD=6`, **`1.02M ch/s`**, **`19.80 dB / MAE 10.76`**) | `350m` Panorama (**1,048,576 Blocks @ 174 FPS**, Zero Artifacts!) |
+| :---: | :---: |
+| ![LOD 0](benchmarks/iter65/bench_1_lod0.png) | ![350m 1M-Block Panorama](benchmarks/iter65/bench_5_horizon_500m.png) |
+
+| Telephoto Mountain `LOD 2` (`FOV=30°`, **`15.75M ch/s`**, Zero Slits!) | Clinical Diff Heatmap (`|real - lod| * 4`) |
+| :---: | :---: |
+| ![Telephoto Mountain LOD 2](benchmarks/iter65/bench_8_zoom_mountain_lod2.png) | ![Clinical Diff](benchmarks/iter65/clinical_diff_dist_lod0.png) |
+
+---
+
 ## Iteration 57 — **3.12M ch/s GPU `LOD 2` (`772k` `LOD 1`, `240k` `LOD 0`) @ 165–174 FPS, Dirt-Sided Grass Terraces, Zero Gray Artifacts & Clinical 6-Chunk Isolated Void Benchmark!**
 
 **Breakthroughs (Iterations 53–57):**

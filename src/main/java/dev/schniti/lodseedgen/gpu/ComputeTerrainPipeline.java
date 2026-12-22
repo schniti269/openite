@@ -19,15 +19,26 @@ public final class ComputeTerrainPipeline implements AutoCloseable {
     private final int maxResidentBricks;
     private int terrainProgramId = 0;
     private int mesherProgramId = 0;
+    private int fusedProgramId = 0;
     private int voxelSsboId = 0;
     private int quadCounterSsboId = 0;
     private int brickFlagsSsboId = 0;
+    private int fusedBatchSsboId = 0;
+    private final int[] fusedBatchCpu = new int[SCRATCH_VOXEL_SLOTS * 8];
 
     private int uWorldSeedLoc;
     private int uBrickOriginLoc;
     private int uVoxelStepLoc;
     private int uBrickSlotLoc;
     private int uDimensionTypeLoc;
+
+    private int fWorldSeedLoc;
+    private int fBrickOriginLoc;
+    private int fVoxelStepLoc;
+    private int fBrickIdxLoc;
+    private int fQuadBaseOffsetLoc;
+    private int fQuadCapacityLoc;
+    private int fDimensionTypeLoc;
 
     private int mBrickSlotLoc;
     private int mBrickIdxLoc;
@@ -50,6 +61,14 @@ public final class ComputeTerrainPipeline implements AutoCloseable {
         terrainProgramId = ShaderCompiler.compileComputeProgram("lod_terrain.comp", customDensityGlsl);
         refreshTerrainUniforms();
 
+        try {
+            fusedProgramId = ShaderCompiler.compileComputeProgram("lod_heightfield_fused.comp", customDensityGlsl);
+            refreshFusedUniforms();
+        } catch (Throwable t) {
+            LodSeedGenClient.LOGGER.warn("Fused heightfield shader unavailable; using 2-pass pipeline: {}", t.getMessage());
+            fusedProgramId = 0;
+        }
+
         mesherProgramId = ShaderCompiler.compileComputeProgram("lod_mesher.comp");
         mBrickSlotLoc = GL46.glGetUniformLocation(mesherProgramId, "uBrickSlot");
         mBrickIdxLoc = GL46.glGetUniformLocation(mesherProgramId, "uBrickIdx");
@@ -64,9 +83,13 @@ public final class ComputeTerrainPipeline implements AutoCloseable {
         quadCounterSsboId = GL46.glCreateBuffers();
         GL46.glNamedBufferStorage(quadCounterSsboId, (long) SCRATCH_VOXEL_SLOTS * 16L * Integer.BYTES, GL46.GL_DYNAMIC_STORAGE_BIT);
 
-        // Per-slot 16+16 tile occupancy flags (128 * uint32 = 512 bytes)
+        // Per-slot 16+16 tile occupancy flags (256 * uint32 = 1 KB)
         brickFlagsSsboId = GL46.glCreateBuffers();
         GL46.glNamedBufferStorage(brickFlagsSsboId, (long) SCRATCH_VOXEL_SLOTS * Integer.BYTES, GL46.GL_DYNAMIC_STORAGE_BIT);
+
+        // Single-dispatch FusedBatchBuffer (256 * 8 uint32 = 8 KB) -> launches all 256 bricks in 1 glDispatchCompute!
+        fusedBatchSsboId = GL46.glCreateBuffers();
+        GL46.glNamedBufferStorage(fusedBatchSsboId, (long) SCRATCH_VOXEL_SLOTS * 8L * Integer.BYTES, GL46.GL_DYNAMIC_STORAGE_BIT);
 
         LodSeedGenClient.LOGGER.info("Allocated GPU Scratch Voxel Ring: {} MB ({} scratch slots for {} resident bricks)",
                 totalBytes / (1024L * 1024L), SCRATCH_VOXEL_SLOTS, maxResidentBricks);
@@ -83,6 +106,15 @@ public final class ComputeTerrainPipeline implements AutoCloseable {
             }
             terrainProgramId = newProg;
             refreshTerrainUniforms();
+            try {
+                int newFused = ShaderCompiler.compileComputeProgram("lod_heightfield_fused.comp", compiledRouterGlsl);
+                if (fusedProgramId != 0) GL46.glDeleteProgram(fusedProgramId);
+                fusedProgramId = newFused;
+                refreshFusedUniforms();
+                LodSeedGenClient.LOGGER.info("Hot-swapped FUSED single-pass SM-shared heightfield kernel (LOD >= 2) with live NoiseRouter AST!");
+            } catch (Throwable ft) {
+                LodSeedGenClient.LOGGER.warn("Fused heightfield kernel failed to compile: {}", ft.getMessage());
+            }
             LodSeedGenClient.LOGGER.info("Hot-swapped GPU lod_terrain.comp with live mod-agnostic NoiseRouter AST!");
             return true;
         } catch (Throwable t) {
@@ -97,6 +129,55 @@ public final class ComputeTerrainPipeline implements AutoCloseable {
         uVoxelStepLoc = GL46.glGetUniformLocation(terrainProgramId, "uVoxelStep");
         uBrickSlotLoc = GL46.glGetUniformLocation(terrainProgramId, "uBrickSlot");
         uDimensionTypeLoc = GL46.glGetUniformLocation(terrainProgramId, "uDimensionType");
+    }
+
+    private void refreshFusedUniforms() {
+        fWorldSeedLoc = GL46.glGetUniformLocation(fusedProgramId, "uWorldSeed");
+        fBrickOriginLoc = GL46.glGetUniformLocation(fusedProgramId, "uBrickOrigin");
+        fVoxelStepLoc = GL46.glGetUniformLocation(fusedProgramId, "uVoxelStep");
+        fBrickIdxLoc = GL46.glGetUniformLocation(fusedProgramId, "uBrickIdx");
+        fQuadBaseOffsetLoc = GL46.glGetUniformLocation(fusedProgramId, "uQuadBaseOffset");
+        fQuadCapacityLoc = GL46.glGetUniformLocation(fusedProgramId, "uQuadCapacity");
+        fDimensionTypeLoc = GL46.glGetUniformLocation(fusedProgramId, "uDimensionType");
+    }
+
+    public boolean isFusedKernelReady() {
+        return fusedProgramId != 0;
+    }
+
+    /** Launches ALL fused bricks in ONE single glDispatchCompute(count, 1, 1) across all 36 AD106 SMs! */
+    public void dispatchFusedBatchSingleCall(
+            long[] nodeKeys, int[] brickSlots, int count,
+            int quadCapacity, long worldSeed, int dimensionType,
+            int noiseSsboId, int quadPoolSsboId, int brickMetaSsboId
+    ) {
+        if (count <= 0 || fusedProgramId == 0) return;
+        int n = Math.min(count, SCRATCH_VOXEL_SLOTS);
+        for (int i = 0; i < n; i++) {
+            long key = nodeKeys[i];
+            int lod = LodNodeKey.unpackLod(key);
+            int step = LodNodeKey.voxelSizeBlocks(lod);
+            int bSize = LodOctreeManager.SECTION_VOXELS * step;
+            int off = i * 8;
+            fusedBatchCpu[off]     = LodNodeKey.unpackX(key) * bSize;
+            fusedBatchCpu[off + 1] = LodNodeKey.unpackY(key) * bSize;
+            fusedBatchCpu[off + 2] = LodNodeKey.unpackZ(key) * bSize;
+            fusedBatchCpu[off + 3] = step;
+            fusedBatchCpu[off + 4] = brickSlots[i];
+            fusedBatchCpu[off + 5] = brickSlots[i] * quadCapacity;
+            fusedBatchCpu[off + 6] = quadCapacity;
+            fusedBatchCpu[off + 7] = dimensionType;
+        }
+        GL46.glNamedBufferSubData(fusedBatchSsboId, 0L, java.util.Arrays.copyOf(fusedBatchCpu, n * 8));
+        GL46.glUseProgram(fusedProgramId);
+        if (noiseSsboId != 0) {
+            GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 1, noiseSsboId);
+        }
+        GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 2, quadPoolSsboId);
+        GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 3, brickMetaSsboId);
+        GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 4, fusedBatchSsboId);
+        GL46.glUniform1i(fWorldSeedLoc, (int) (worldSeed ^ (worldSeed >>> 32)));
+        GL46.glDispatchCompute(n, 1, 1);
     }
 
     /** Generates one 32x32x32 LOD brick at the N-sized resolution of its LOD level. */
@@ -262,9 +343,11 @@ public final class ComputeTerrainPipeline implements AutoCloseable {
 
     @Override
     public void close() {
+        if (fusedBatchSsboId != 0) GL46.glDeleteBuffers(fusedBatchSsboId);
         if (brickFlagsSsboId != 0) GL46.glDeleteBuffers(brickFlagsSsboId);
         if (quadCounterSsboId != 0) GL46.glDeleteBuffers(quadCounterSsboId);
         if (voxelSsboId != 0) GL46.glDeleteBuffers(voxelSsboId);
+        if (fusedProgramId != 0) GL46.glDeleteProgram(fusedProgramId);
         if (mesherProgramId != 0) GL46.glDeleteProgram(mesherProgramId);
         if (terrainProgramId != 0) GL46.glDeleteProgram(terrainProgramId);
     }

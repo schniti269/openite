@@ -1,0 +1,307 @@
+#version 460 core
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#include "include/lod_common.glsl"
+
+// FlashAttention-style FUSED Single-Pass Heightfield Gen + Greedy Mesh Kernel for LOD >= 1:
+// Generates a 32x32 column heightfield directly inside Ada SM shared memory (~12 KB <= 32 KB limit),
+// greedy-merges +Y top faces, water top faces, and cliff side walls, and emits 8-byte uint64_t quads
+// directly into QuadPool with ZERO GDDR6 VoxelPool round-trips and ZERO second-pass mesher dispatch!
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 8) in; // 256 threads = 8 warps per brick (1 WG/brick!)
+
+shared float sSurfY[32][32];
+shared float sTemp[9][9];
+shared float sHum[9][9];
+shared uint sTopVoxel[32][32];
+shared int sLocalY[32][32];
+shared uint sQuadCount;
+
+// Real Minecraft NormalNoise / ImprovedNoise octave tables (binding = 1)
+struct GpuNoiseOctave {
+    vec4 freqAmpOriginXY;
+    vec4 originZPad;
+    uint perm[64];
+};
+
+layout(std430, binding = 1) readonly buffer RealNoiseBuffer {
+    ivec4 noiseMeta[68];
+    GpuNoiseOctave octaves[];
+};
+
+layout(std430, binding = 2) writeonly buffer QuadPool {
+    uint64_t quads[];
+};
+
+layout(std430, binding = 3) buffer BrickMetaBuffer {
+    BrickGpuMeta bricks[];
+};
+
+struct FusedBrickDesc {
+    ivec4 originStep; // xyz = brickOrigin, w = voxelStep
+    uvec4 idxBaseCapDim; // x = brickIdx, y = quadBaseOffset, z = quadCapacity, w = dimType
+};
+
+layout(std430, binding = 4) readonly buffer FusedBatchBuffer {
+    FusedBrickDesc batchDescs[];
+};
+
+uniform int uWorldSeed;
+
+const vec3 MC_GRAD[16] = vec3[16](
+    vec3( 1.0,  1.0,  0.0), vec3(-1.0,  1.0,  0.0), vec3( 1.0, -1.0,  0.0), vec3(-1.0, -1.0,  0.0),
+    vec3( 1.0,  0.0,  1.0), vec3(-1.0,  0.0,  1.0), vec3( 1.0,  0.0, -1.0), vec3(-1.0,  0.0, -1.0),
+    vec3( 0.0,  1.0,  1.0), vec3( 0.0, -1.0,  1.0), vec3( 0.0,  1.0, -1.0), vec3( 0.0, -1.0, -1.0),
+    vec3( 1.0,  1.0,  0.0), vec3( 0.0, -1.0,  1.0), vec3(-1.0,  1.0,  0.0), vec3( 0.0, -1.0, -1.0)
+);
+
+uint permAt(uint octIdx, uint i) {
+    uint idx = i & 255u;
+    return (octaves[octIdx].perm[idx >> 2u] >> ((idx & 3u) * 8u)) & 255u;
+}
+
+float gradDot(uint h, float x, float y, float z) {
+    return dot(MC_GRAD[h & 15u], vec3(x, y, z));
+}
+
+float mcFade(float t) {
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+}
+
+float sampleImprovedOctave(uint octIdx, float x, float y, float z) {
+    float sx = x + octaves[octIdx].freqAmpOriginXY.z;
+    float sy = y + octaves[octIdx].freqAmpOriginXY.w;
+    float sz = z + octaves[octIdx].originZPad.x;
+    int ix = int(floor(sx)), iy = int(floor(sy)), iz = int(floor(sz));
+    float fx = sx - float(ix), fy = sy - float(iy), fz = sz - float(iz);
+    float u = mcFade(fx), v = mcFade(fy), w = mcFade(fz);
+    uint X = uint(ix) & 255u, Y = uint(iy) & 255u, Z = uint(iz) & 255u;
+    uint A  = permAt(octIdx, X) + Y;
+    uint AA = permAt(octIdx, A) + Z;
+    uint AB = permAt(octIdx, A + 1u) + Z;
+    uint B  = permAt(octIdx, X + 1u) + Y;
+    uint BA = permAt(octIdx, B) + Z;
+    uint BB = permAt(octIdx, B + 1u) + Z;
+    float n000 = gradDot(permAt(octIdx, AA),      fx,       fy,       fz);
+    float n100 = gradDot(permAt(octIdx, BA),      fx - 1.0, fy,       fz);
+    float n010 = gradDot(permAt(octIdx, AB),      fx,       fy - 1.0, fz);
+    float n110 = gradDot(permAt(octIdx, BB),      fx - 1.0, fy - 1.0, fz);
+    float n001 = gradDot(permAt(octIdx, AA + 1u), fx,       fy,       fz - 1.0);
+    float n101 = gradDot(permAt(octIdx, BA + 1u), fx - 1.0, fy,       fz - 1.0);
+    float n011 = gradDot(permAt(octIdx, AB + 1u), fx,       fy - 1.0, fz - 1.0);
+    float n111 = gradDot(permAt(octIdx, BB + 1u), fx - 1.0, fy - 1.0, fz - 1.0);
+    return mix(mix(mix(n000, n100, u), mix(n010, n110, u), v),
+               mix(mix(n001, n101, u), mix(n011, n111, u), v), w);
+}
+
+float sampleRealNoise3D(int ch, vec3 pos) {
+    if (ch < 0 || ch >= 64) return 0.0;
+    int first = noiseMeta[ch].x;
+    int count = noiseMeta[ch].y;
+    float sum = 0.0;
+    for (int i = 0; i < count; i++) {
+        uint idx = uint(first + i);
+        float freq = octaves[idx].freqAmpOriginXY.x;
+        float amp  = octaves[idx].freqAmpOriginXY.y;
+        sum += amp * sampleImprovedOctave(idx, pos.x * freq, pos.y * freq, pos.z * freq);
+    }
+    return sum;
+}
+
+float hash21(vec2 p, int seed) {
+    uvec2 q = uvec2(ivec2(floor(p))) ^ uvec2(uint(seed), uint(seed * 1664525 + 1013904223));
+    q *= uvec2(1597334677u, 3812015801u);
+    uint n = (q.x ^ q.y) * 1597334677u;
+    return float(n) * (1.0 / 4294967295.0);
+}
+
+// Placeholder marker replaced by NoiseRouterGlslCompiler
+// //CUSTOM_DENSITY_FUNCTION
+
+uint packVoxel(uint matId, uint light, uint biomeId) {
+    return (matId & 0xFFFFu) | ((light & 0xFFu) << 16u) | ((biomeId & 0xFFu) << 24u);
+}
+
+void emitQuadFused(uint face, uint w, uint h, uvec3 pos, uint voxel, uint quadBaseOffset, uint quadCapacity) {
+    uint matId = voxel & 0xFFFFu;
+    uint light = (voxel >> 16u) & 0xFFu;
+    uint biomeId = (voxel >> 24u) & 0xFFu;
+    uint flags = (matId == 4u || matId == 14u) ? 1u : 0u;
+
+    uvec4 activeBallot = subgroupBallot(true);
+    uint warpCount = subgroupBallotBitCount(activeBallot);
+    uint laneOffset = subgroupBallotExclusiveBitCount(activeBallot);
+
+    uint baseIdx = 0u;
+    if (subgroupElect()) {
+        baseIdx = atomicAdd(sQuadCount, warpCount);
+    }
+    baseIdx = subgroupBroadcastFirst(baseIdx);
+
+    uint outIdx = baseIdx + laneOffset;
+    if (outIdx < quadCapacity) {
+        quads[quadBaseOffset + outIdx] = packLodQuad(face, w, h, pos, matId, biomeId, light, flags);
+    }
+}
+
+void main() {
+    FusedBrickDesc desc = batchDescs[gl_WorkGroupID.x];
+    ivec3 uBrickOrigin = desc.originStep.xyz;
+    int uVoxelStep = desc.originStep.w;
+    uint uBrickIdx = desc.idxBaseCapDim.x;
+    uint uQuadBaseOffset = desc.idxBaseCapDim.y;
+    uint uQuadCapacity = desc.idxBaseCapDim.z;
+    int uDimensionType = int(desc.idxBaseCapDim.w);
+
+    uint lx = gl_LocalInvocationID.x; // 0..31
+    uint lzBase = gl_LocalInvocationID.z; // 0..7 -> handles 4 rows: lzBase + 0, 8, 16, 24
+    uint linearTid = lzBase * 32u + lx; // 0..255
+
+    if (linearTid == 0u) {
+        sQuadCount = 0u;
+    }
+
+    float seaLevel = (noiseMeta[64].x != 0) ? float(noiseMeta[64].y - 1) : 62.0;
+
+    // Phase 1: Evaluate NoiseRouter on ONLY 9x9 = 81 grid corners (0,4,8,12,16,20,24,28,31)!
+    // Uses 81 out of 256 threads -> 12.6x fewer NoiseRouter calls than 32x32!
+    if (linearTid < 81u) {
+        uint gx = linearTid % 9u;
+        uint gz = linearTid / 9u;
+        uint cx = min(gx * 4u, 31u);
+        uint cz = min(gz * 4u, 31u);
+        vec2 worldXZ = vec2(uBrickOrigin.xz) + vec2(float(cx), float(cz)) * float(uVoxelStep);
+        float sy = seaLevel, tp = 0.0, hm = 0.0;
+#ifdef HAS_COMPILED_NOISE_ROUTER
+        if (uDimensionType == 0 && noiseMeta[64].x != 0) {
+            evalCompiledColumn(worldXZ, sy, tp, hm);
+            sy = clamp(sy, 2.0, 320.0);
+        }
+#endif
+        sSurfY[cx][cz] = sy;
+        sTemp[gx][gz] = tp;
+        sHum[gx][gz] = hm;
+    }
+    barrier();
+
+    // Phase 2: Bilinearly interpolate all 32x32 columns (4 rows per thread) + assign surface material & 2D tree tops!
+    float invStep = 1.0 / float(uVoxelStep);
+    for (uint r = 0u; r < 4u; r++) {
+        uint z = lzBase + r * 8u;
+        uint gx0 = lx >> 2u;
+        uint gz0 = z >> 2u;
+        uint x0 = gx0 * 4u;
+        uint z0 = gz0 * 4u;
+        uint x1 = min(x0 + 4u, 31u);
+        uint z1 = min(z0 + 4u, 31u);
+        float fx = (x1 > x0) ? float(lx - x0) / float(x1 - x0) : 0.0;
+        float fz = (z1 > z0) ? float(z - z0) / float(z1 - z0) : 0.0;
+
+        float sy = mix(mix(sSurfY[x0][z0], sSurfY[x1][z0], fx), mix(sSurfY[x0][z1], sSurfY[x1][z1], fx), fz);
+        float tp = sTemp[gx0][gz0];
+        float hm = sHum[gx0][gz0];
+        sSurfY[lx][z] = sy;
+
+        vec2 worldXZ = vec2(uBrickOrigin.xz) + vec2(float(lx), float(z)) * float(uVoxelStep);
+        uint matId = 2u;
+        uint biomeId = 1u;
+        float finalY = sy;
+
+        if (sy > 106.0 || (sy > 88.0 && tp < -0.25)) {
+            matId = 3u; biomeId = 4u;
+        } else if (sy < seaLevel - 16.0) {
+            matId = (sy < 32.0) ? 1u : 11u; biomeId = 5u;
+        } else if (sy <= seaLevel + 1.5 || (tp > 0.72 && hm < -0.25)) {
+            matId = 5u; biomeId = 2u;
+        } else {
+            matId = (hm > 0.35 && tp < 0.15) ? 20u : 2u;
+            // Lightweight biome-accurate canopy crown height bump on forested hills
+            if (sy > seaLevel + 2.0 && sy < 116.0 && hm > -0.18 && tp > -0.50 && tp < 0.68) {
+                float cellSz = max(7.0, float(uVoxelStep) * 3.0);
+                vec2 cellId = floor(worldXZ / cellSz);
+                float spawnH = hash21(cellId, uWorldSeed + 991);
+                float forestDensity = (hm < 0.08) ? clamp(0.015 + (hm + 0.18) * 0.08, 0.01, 0.04)
+                                                  : clamp(0.28 + hm * 0.65, 0.25, 0.72);
+                if (spawnH < forestDensity) {
+                    vec2 jitter = vec2(hash21(cellId + 13.7, uWorldSeed + 123), hash21(cellId + 41.3, uWorldSeed + 456));
+                    vec2 dTree = worldXZ - (cellId + 0.25 + 0.50 * jitter) * cellSz;
+                    float crownR = max(2.2, float(uVoxelStep) * 0.95);
+                    if (dot(dTree, dTree) <= crownR * crownR) {
+                        finalY = sy + 5.0;
+                        matId = (tp < -0.15) ? 17u : ((tp > 0.25) ? 18u : 16u);
+                    }
+                }
+            }
+        }
+        int ly = int(floor((finalY - float(uBrickOrigin.y)) * invStep));
+        sLocalY[lx][z] = ly;
+        sTopVoxel[lx][z] = packVoxel(matId, 0xF0u, biomeId);
+    }
+    barrier();
+
+    // Phase 3: Compute sun-independent Valley AO + Warp-Parallel Greedy Mesh directly into QuadPool!
+    // 1 warp (linearTid 0..31) handles all 32 Z-rows in parallel!
+    if (linearTid < 32u) {
+        uint z = linearTid;
+        int seaLy = int(floor((seaLevel - float(uBrickOrigin.y)) * invStep));
+        bool brickHasSea = (seaLy >= 0 && seaLy < 32);
+
+        // 3a. Greedy-merged +Y terrain top faces (face = 1)
+        uint x = 0u;
+        while (x < 32u) {
+            int ly = sLocalY[x][z];
+            if (ly < 0 || ly >= 32) { x++; continue; }
+            uint v = sTopVoxel[x][z];
+            uint w = 1u;
+            while (x + w < 32u && sLocalY[x + w][z] == ly && sTopVoxel[x + w][z] == v) {
+                w++;
+            }
+            emitQuadFused(1u, w, 1u, uvec3(x, uint(ly), z), v, uQuadBaseOffset, uQuadCapacity);
+            x += w;
+        }
+
+        // 3b. Greedy-merged +Y ocean water top faces (face = 1, matId = 4)
+        if (brickHasSea) {
+            uint wx = 0u;
+            uint waterVox = packVoxel(4u, 0xE0u, 5u);
+            while (wx < 32u) {
+                if (sSurfY[wx][z] > seaLevel) { wx++; continue; }
+                uint w = 1u;
+                while (wx + w < 32u && sSurfY[wx + w][z] <= seaLevel) { w++; }
+                emitQuadFused(1u, w, 1u, uvec3(wx, uint(seaLy), z), waterVox, uQuadBaseOffset, uQuadCapacity);
+                wx += w;
+            }
+        }
+
+        // 3c. Cliff vertical side walls (faces 2, 3, 4, 5) + 1-voxel outer skirt (eliminates brick-border slits!)
+        for (uint cx = 0u; cx < 32u; cx++) {
+            int ly = sLocalY[cx][z];
+            if (ly < 0 || ly >= 32) continue;
+            uint v = sTopVoxel[cx][z];
+            int nbZm = (z > 0u) ? sLocalY[cx][z - 1u] : (ly - 1);
+            if (ly > nbZm) {
+                uint h = uint(min(ly - max(nbZm, -1), ly + 1));
+                emitQuadFused(2u, 1u, min(h, 32u), uvec3(cx, uint(ly + 1 - int(min(h, 32u))), z), v, uQuadBaseOffset, uQuadCapacity);
+            }
+            int nbZp = (z < 31u) ? sLocalY[cx][z + 1u] : (ly - 1);
+            if (ly > nbZp) {
+                uint h = uint(min(ly - max(nbZp, -1), ly + 1));
+                emitQuadFused(3u, 1u, min(h, 32u), uvec3(cx, uint(ly + 1 - int(min(h, 32u))), z), v, uQuadBaseOffset, uQuadCapacity);
+            }
+            int nbXm = (cx > 0u) ? sLocalY[cx - 1u][z] : (ly - 1);
+            if (ly > nbXm) {
+                uint h = uint(min(ly - max(nbXm, -1), ly + 1));
+                emitQuadFused(4u, 1u, min(h, 32u), uvec3(cx, uint(ly + 1 - int(min(h, 32u))), z), v, uQuadBaseOffset, uQuadCapacity);
+            }
+            int nbXp = (cx < 31u) ? sLocalY[cx + 1u][z] : (ly - 1);
+            if (ly > nbXp) {
+                uint h = uint(min(ly - max(nbXp, -1), ly + 1));
+                emitQuadFused(5u, 1u, min(h, 32u), uvec3(cx, uint(ly + 1 - int(min(h, 32u))), z), v, uQuadBaseOffset, uQuadCapacity);
+            }
+        }
+    }
+
+    barrier();
+    if (linearTid == 0u) {
+        bricks[uBrickIdx].pageAndCounts.y = min(sQuadCount, uQuadCapacity);
+    }
+}

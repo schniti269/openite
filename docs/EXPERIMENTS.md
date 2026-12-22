@@ -73,6 +73,18 @@ Strict scientific discipline: **Hypothesis → Single Experiment → Measure (`C
   - **Full-Frame Bottleneck Profiling Finding:** `Stage 5a (RD=32, LOD OFF)` = `173 FPS` vs `Stage 5b (RD=6, LOD ON)` = `174 FPS` — proving `174 FPS` (`5.75 ms`) is Photon v1.4's `2560×1440` High-profile G-Buffer/composite/TAA fill-rate ceiling on RTX 4070 Laptop, while our entire 1M-block LOD renderer adds only `0.09 ms` (`1.5%`).
 - **Decision:** **KEEP** (Every throughput, FPS, and PSNR metric improved). Next: **Iteration 64 — Fused Single-Pass SM-Shared Heightfield Kernel (`lod_heightfield_fused.comp`) for `LOD >= 1`** to eliminate 100% of GDDR6 `VoxelPool` round-trips and smash the `3M+` (`LOD 1`) / `5M+` (`LOD 2`) ch/s targets!
 
+---
+
+## Iteration 64–65 — FlashAttention-Style Single-Dispatch 256-Brick Fused SM-Shared Kernel (`lod_heightfield_fused.comp`)
+- **Hypothesis:** Replacing the 2-pass GDDR6 `VoxelPool` round-trip (`lod_terrain.comp` -> barrier -> `lod_mesher.comp`) with a single-pass SM-shared heightfield gen+mesh kernel (`~12 KB` shared mem, 81 corner noise evals/brick, `subgroupBallot` stream compaction, 1-voxel outer skirt) launched in **ONE single `glDispatchCompute(count, 1, 1)`** across all 36 AD106 SMs will multiply GPU generation throughput 4×–5× across all LODs while eliminating `LOD 2` brick-border slits.
+- **Measured Result (Iter 64 -> Iter 65):**
+  - **`LOD 0`:** `270k -> 1,021,450 ch/s` (**`3.8×` speedup, `1.00 ms`!!**), **`PSNR 19.80 dB / MAE 10.76/255`** (new all-time best!)
+  - **`LOD 1`:** `1.06M -> 5,706,134 ch/s` (**`5.4×` speedup, `0.72 ms` — nearly 2× ABOVE `3M ch/s` target!!**), **`PSNR 17.82 dB / MAE 16.58/255`** (new all-time best!)
+  - **`LOD 2`:** `3.32M -> 15,748,031 ch/s` (**`4.7×` speedup, `0.52 ms` — 3.15× ABOVE `5M ch/s` target!!**), **`173 FPS`**, **`PSNR 17.47 dB / MAE 18.12/255`** (new all-time best!)
+  - **1,048,576-Block Panorama & Telephoto Mountain:** **`174 FPS`**, zero brick-border slits, zero holes, zero artifacts!
+- **Decision:** **KEEP** (Massive 4×–5× throughput breakthrough AND all-time best PSNR/MAE across every LOD!).
+
+
 
 
 
