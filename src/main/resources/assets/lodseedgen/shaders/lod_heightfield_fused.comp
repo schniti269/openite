@@ -168,6 +168,26 @@ void emitBoxFused(uvec3 pos, uint dx, uint dy, uint dz, uint voxel, uint quadBas
     emitQuadFused(5u, dz, dy, uvec3(pos.x + dx - 1u, pos.y, pos.z), voxel, quadBaseOffset, quadCapacity);
 }
 
+void emitBoxClamped(int x0, int y0, int z0, int dx, int dy, int dz, uint voxel, uint quadBaseOffset, uint quadCapacity) {
+    int cx0 = max(x0, 0), cy0 = max(y0, 0), cz0 = max(z0, 0);
+    int cx1 = min(x0 + dx, 32), cy1 = min(y0 + dy, 32), cz1 = min(z0 + dz, 32);
+    if (cx1 <= cx0 || cy1 <= cy0 || cz1 <= cz0) return;
+    emitBoxFused(uvec3(uint(cx0), uint(cy0), uint(cz0)), uint(cx1 - cx0), uint(cy1 - cy0), uint(cz1 - cz0),
+            voxel, quadBaseOffset, quadCapacity);
+}
+
+uint classifyBiomeTint(float tp, float hm, float sy) {
+    if (tp < -0.35) return 3u;                  // Snowy Plains / Tundra (#80B497)
+    if (tp < -0.12) return 2u;                  // Taiga / Cool Alpine (#86B783)
+    if (tp > 0.55 && hm < -0.10) return 5u;     // Desert / Badlands (#BFB755)
+    if (tp > 0.35 && hm < 0.05) return 4u;      // Savanna / Dry Plains (#BFB755)
+    if (tp > 0.30 && hm > 0.30) return 6u;      // Jungle / Lush (#59C93C)
+    if (hm > 0.35 && tp < 0.15) return 7u;      // Swamp (#6A7039)
+    if (hm > 0.25 && sy > 70.0) return 8u;      // Dark Forest (#507A32)
+    if (hm > -0.10) return 1u;                  // Forest / Birch Forest (#79C05A)
+    return 0u;                                  // Plains (#91BD59)
+}
+
 void main() {
     FusedBrickDesc desc = batchDescs[gl_WorkGroupID.x];
     ivec3 uBrickOrigin = desc.originStep.xyz;
@@ -243,56 +263,56 @@ void main() {
 
         vec2 worldXZ = vec2(uBrickOrigin.xz) + vec2(float(lx), float(z)) * float(uVoxelStep);
         uint matId = 2u;
-        uint biomeId = 1u;
+        uint biomeId = classifyBiomeTint(tp, hm, sy);
         float finalY = sy;
 
+        // Authentic Minecraft + Tectonic snowline:
+        // Cold biomes (tp < -0.18) get snow above Y=96; temperate biomes only get snow on extreme alpine peaks (Y > 148)!
+        // Temperate hills between Y=112..148 become Stony Peaks / Windswept rocky crags instead of unnatural white tabletops!
         float snowNoise = 6.0 * sin(worldXZ.x * 0.025 + worldXZ.y * 0.017) + 4.0 * cos(worldXZ.y * 0.031 - worldXZ.x * 0.013);
-        if (sy > 106.0 + snowNoise || (sy > 88.0 + snowNoise && tp < -0.25)) {
-            matId = 3u; biomeId = 4u;
+        if ((tp < -0.18 && sy > 96.0 + snowNoise) || sy > 148.0 + snowNoise) {
+            matId = 3u; biomeId = 3u;
+        } else if (sy > 114.0 + snowNoise * 0.8 && tp >= -0.18) {
+            matId = (sy > 124.0 + snowNoise * 0.5) ? 1u : 11u; // Stony Peaks / gravel alpine transition
         } else if (sy < seaLevel - 16.0) {
-            matId = (sy < 32.0) ? 1u : 11u; biomeId = 5u;
-        } else if (sy <= seaLevel + 1.5 || (tp > 0.72 && hm < -0.25)) {
-            matId = 5u; biomeId = 2u;
+            matId = (sy < 32.0) ? 1u : 11u;
+        } else if (sy <= seaLevel + 1.5 || (tp > 0.68 && hm < -0.22)) {
+            matId = 5u;
         } else {
-            matId = (hm > 0.35 && tp < 0.15) ? 20u : 2u;
-            // Fast biome-valid surface structure foundation & courtyard stamping (villages, temples, outposts)
+            matId = (biomeId == 7u) ? 20u : 2u;
+            // Fast biome-valid surface structure foundation & organic village paths (no artificial gray waffle grid!)
             int numStamps = min(stampHeader.x, 128);
-            bool stamped = false;
-            if (numStamps > 0 && sy > seaLevel + 2.0 && sy < 98.0) {
+            if (numStamps > 0 && sy > seaLevel + 2.0 && sy < 104.0) {
                 for (int si = 0; si < numStamps; si++) {
                     vec4 pr = stamps[si].posRadius;
                     vec2 d = worldXZ - pr.xz;
-                    if (abs(d.x) > pr.w || abs(d.y) > pr.w) continue;
+                    if (dot(d, d) > pr.w * pr.w) continue;
                     int style = int(stamps[si].meta.y + 0.5);
                     if (style == 0) {
-                        vec2 cell = floor((d + pr.w) / 11.0);
-                        vec2 local = mod(d + pr.w, 11.0) - 5.5;
-                        if (hash21(cell + stamps[si].meta.z * 97.0, uWorldSeed + 511) > 0.35
-                                && abs(local.x) <= 3.5 && abs(local.y) <= 3.5) {
+                        vec2 cell = floor((d + pr.w) / 13.0);
+                        vec2 local = mod(d + pr.w, 13.0) - 6.5;
+                        float plotH = hash21(cell + stamps[si].meta.z * 97.0, uWorldSeed + 511);
+                        if (plotH > 0.30 && abs(local.x) <= 3.5 && abs(local.y) <= 3.5) {
                             if (uVoxelStep >= 4) {
-                                // At far LOD >= 2, bake pitched plank/timber roof directly into heightfield
                                 finalY = sy + 4.5 + max(0.0, 3.5 - abs(local.x)) * 0.75;
                                 matId = (abs(local.x) <= 2.0) ? 22u : 21u;
                             } else {
-                                // At LOD 0 & 1, set cobblestone foundation here; Phase 3f emits full 3D house!
-                                matId = 23u;
+                                matId = 23u; // Cobblestone house foundation; Phase 3f emits full 3D house!
                             }
-                            stamped = true;
                             break;
-                        } else if (abs(local.x) <= 1.0 || abs(local.y) <= 1.0) {
-                            // Village gravel/cobble connecting paths!
-                            matId = 11u;
-                            stamped = true;
+                        } else if (plotH <= 0.30 && plotH > 0.14 && abs(local.x) <= 3.0 && abs(local.y) <= 2.0) {
+                            matId = 22u; // Village wheat/hay farm plot!
+                            break;
+                        } else if (abs(d.x) <= 1.6 || abs(d.y) <= 1.6) {
+                            // Only two main village crossroad dirt/gravel paths (eliminates artificial checkerboard waffle!)
+                            matId = 10u;
                             break;
                         }
                     } else if (abs(d.x) <= 5.0 && abs(d.y) <= 5.0) {
                         if (uVoxelStep >= 4) {
                             finalY = sy + stamps[si].meta.x;
-                            matId = (style == 2) ? 5u : 23u;
-                        } else {
-                            matId = (style == 2) ? 5u : 23u;
                         }
-                        stamped = true;
+                        matId = (style == 2) ? 5u : 23u;
                         break;
                     }
                 }
@@ -403,17 +423,18 @@ void main() {
                 if (mId != 2u && mId != 20u) continue;
                 vec2 wXZ = vec2(uBrickOrigin.xz) + vec2(float(cx), float(z)) * float(uVoxelStep);
                 float ch = hash21(wXZ, uWorldSeed + 4441);
+                uint biomeId = (v >> 24u) & 0xFFu;
                 if (ch < 0.34) {
-                    uint grassVox = packVoxel(25u, (v >> 16u) & 0xFFu, 1u);
+                    uint grassVox = packVoxel(25u, (v >> 16u) & 0xFFu, biomeId);
                     emitQuadFused(2u, 1u, 1u, uvec3(cx, uint(ly + 1), z), grassVox, uQuadBaseOffset, uQuadCapacity);
                     emitQuadFused(4u, 1u, 1u, uvec3(cx, uint(ly + 1), z), grassVox, uQuadBaseOffset, uQuadCapacity);
                 } else if (ch < 0.37) {
                     uint flMat = (ch < 0.355) ? 26u : 27u;
-                    uint flVox = packVoxel(flMat, (v >> 16u) & 0xFFu, 1u);
+                    uint flVox = packVoxel(flMat, (v >> 16u) & 0xFFu, biomeId);
                     emitQuadFused(2u, 1u, 1u, uvec3(cx, uint(ly + 1), z), flVox, uQuadBaseOffset, uQuadCapacity);
                     emitQuadFused(4u, 1u, 1u, uvec3(cx, uint(ly + 1), z), flVox, uQuadBaseOffset, uQuadCapacity);
                 } else if (ch < 0.373 && uVoxelStep == 1) {
-                    uint pVox = packVoxel(28u, (v >> 16u) & 0xFFu, 1u);
+                    uint pVox = packVoxel(28u, (v >> 16u) & 0xFFu, biomeId);
                     emitQuadFused(1u, 1u, 1u, uvec3(cx, uint(ly + 1), z), pVox, uQuadBaseOffset, uQuadCapacity);
                     emitQuadFused(2u, 1u, 1u, uvec3(cx, uint(ly + 1), z), pVox, uQuadBaseOffset, uQuadCapacity);
                     emitQuadFused(4u, 1u, 1u, uvec3(cx, uint(ly + 1), z), pVox, uQuadBaseOffset, uQuadCapacity);
@@ -421,36 +442,42 @@ void main() {
             }
         }
 
-        // 3e. Shaped Multi-Species 3D Trees (LOD 0 & LOD 1) + 2D Crossed-Quad Tree Impostors (LOD >= 2)!
-        // Includes deterministic +-1 organic jitter (breaks grid rows!) and upper-brick canopy continuity (ly up to 29)!
-        uint tStep = (uVoxelStep == 1) ? 5u : ((uVoxelStep == 2) ? 3u : 2u);
-        if ((z % tStep) == (tStep >> 1u) && z >= 2u && z <= 29u) {
-            for (uint cxBase = (tStep >> 1u); cxBase <= 29u; cxBase += tStep) {
-                if (cxBase < 2u) continue;
-                vec2 cellWorldXZ = vec2(uBrickOrigin.xz) + vec2(float(cxBase), float(z)) * float(uVoxelStep);
-                vec2 cellId = floor(cellWorldXZ / (float(tStep) * float(uVoxelStep)));
-                // Organic +-1 voxel jitter across LOD 0, LOD 1, AND LOD 2 so forests NEVER form straight grid lanes!
-                uint cx = cxBase;
-                uint cz = z;
-                if (uVoxelStep <= 4) {
-                    int jx = int(floor(hash21(cellId + 13.7, uWorldSeed + 123) * 3.0)) - 1;
-                    int jz = int(floor(hash21(cellId + 41.3, uWorldSeed + 456) * 3.0)) - 1;
-                    cx = uint(clamp(int(cxBase) + jx, 2, 29));
-                    cz = uint(clamp(int(z) + jz, 2, 29));
-                }
+        // 3e. Seamless World-Space Multi-Species 3D Trees (LOD 0 & 1) + 2D Crossed-Quad Impostors (LOD >= 2)!
+        // Spans ALL columns 0..31 using world-aligned tree cells + clamped canopies -> ZERO straight firebreak lanes at brick borders!
+        int tStep = (uVoxelStep == 1) ? 5 : ((uVoxelStep == 2) ? 3 : 2);
+        int worldZBase = uBrickOrigin.z + int(z) * uVoxelStep;
+        int cellWorldSz = tStep * uVoxelStep;
+        int cellZ = int(floor(float(worldZBase) / float(cellWorldSz)));
+        int cellZOrigin = cellZ * cellWorldSz;
+        int zInCell = (worldZBase - cellZOrigin) / uVoxelStep;
+        if (zInCell == (tStep >> 1)) {
+            int worldXStart = uBrickOrigin.x;
+            int firstCellX = int(floor(float(worldXStart) / float(cellWorldSz)));
+            int lastCellX  = int(floor(float(worldXStart + 31 * uVoxelStep) / float(cellWorldSz)));
+            for (int cellX = firstCellX; cellX <= lastCellX; cellX++) {
+                vec2 cellId = vec2(float(cellX), float(cellZ));
+                int jx = int(floor(hash21(cellId + 13.7, uWorldSeed + 123) * float(tStep))) - (tStep >> 1);
+                int jz = int(floor(hash21(cellId + 41.3, uWorldSeed + 456) * float(tStep))) - (tStep >> 1);
+                int wxTree = cellX * cellWorldSz + ((tStep >> 1) + jx) * uVoxelStep;
+                int wzTree = cellZ * cellWorldSz + ((tStep >> 1) + jz) * uVoxelStep;
+                int lxTree = (wxTree - uBrickOrigin.x) / uVoxelStep;
+                int lzTree = (wzTree - uBrickOrigin.z) / uVoxelStep;
+                if (lxTree < 0 || lxTree > 31 || lzTree < 0 || lzTree > 31) continue;
+
+                uint cx = uint(lxTree);
+                uint cz = uint(lzTree);
                 int ly = sLocalY[cx][cz];
                 if (ly < 0 || ly >= 29) continue;
                 uint v = sTopVoxel[cx][cz];
                 uint mId = v & 0xFFFFu;
                 if (mId != 2u && mId != 20u) continue;
                 float sy = sSurfY[cx][cz];
-                if (sy <= seaLevel + 2.0 || sy >= 118.0) continue;
+                if (sy <= seaLevel + 2.0 || sy >= 114.0) continue;
 
                 float tp = sTemp[cx >> 2u][cz >> 2u];
                 float hm = sHum[cx >> 2u][cz >> 2u];
                 if (tp < -0.50 || tp > 0.68) continue;
 
-                // Accurate MC multi-noise Forest/Birch/Taiga density curve
                 float forestDensity = (hm > -0.14)
                         ? clamp(0.32 + (hm + 0.14) * 1.45, 0.28, 0.84)
                         : clamp(0.03 + (hm + 0.35) * 0.12, 0.01, 0.06);
@@ -460,18 +487,17 @@ void main() {
 
                 float spH = hash21(cellId + 71.3, uWorldSeed + 2027);
                 uint skyLight = (v >> 16u) & 0xFFu;
+                uint biomeId  = (v >> 24u) & 0xFFu;
                 bool isSpruce = (tp < -0.15);
                 bool isBirch  = (!isSpruce && spH < 0.48);
                 uint leafMat  = isSpruce ? 17u : (isBirch ? 18u : 16u);
                 uint trunkMat = isBirch ? 29u : 21u;
-                uint leafVox  = packVoxel(leafMat, skyLight, 1u);
-                uint trunkVox = packVoxel(trunkMat, max(skyLight - 0x20u, 0xA0u), 1u);
+                uint leafVox  = packVoxel(leafMat, skyLight, biomeId);
+                uint trunkVox = packVoxel(trunkMat, max(skyLight - 0x20u, 0xA0u), biomeId);
 
                 if (uVoxelStep == 1) {
-                    // LOD 0: Full 3D multi-species tree with visible trunk + 2/3-tier shaped canopy (clamped cleanly to brick top!)
                     uint th = isSpruce ? 2u : (3u + uint(spH > 0.72));
-                    uint maxAvail = uint(max(31 - ly, 0));
-                    uint actualTh = min(th, maxAvail);
+                    uint actualTh = min(th, uint(max(31 - ly, 0)));
                     if (actualTh >= 1u) {
                         emitQuadFused(2u, 1u, actualTh, uvec3(cx, uint(ly + 1), cz), trunkVox, uQuadBaseOffset, uQuadCapacity);
                         emitQuadFused(3u, 1u, actualTh, uvec3(cx, uint(ly + 1), cz), trunkVox, uQuadBaseOffset, uQuadCapacity);
@@ -480,29 +506,25 @@ void main() {
                     }
                     int crownY = ly + 1 + int(actualTh);
                     if (crownY < 31) {
-                        uint lowerH = uint(min(2, 32 - crownY));
-                        emitBoxFused(uvec3(cx - 1u, uint(crownY), cz - 1u), 3u, lowerH, 3u, leafVox, uQuadBaseOffset, uQuadCapacity);
-                        int capY = crownY + int(lowerH);
+                        int lowerH = min(2, 32 - crownY);
+                        emitBoxClamped(lxTree - 1, crownY, lzTree - 1, 3, lowerH, 3, leafVox, uQuadBaseOffset, uQuadCapacity);
+                        int capY = crownY + lowerH;
                         if (capY < 32) {
                             if (isSpruce) {
-                                uint tipH = uint(min(2, 32 - capY));
-                                emitBoxFused(uvec3(cx, uint(capY), cz), 1u, tipH, 1u, leafVox, uQuadBaseOffset, uQuadCapacity);
+                                emitBoxClamped(lxTree, capY, lzTree, 1, min(2, 32 - capY), 1, leafVox, uQuadBaseOffset, uQuadCapacity);
                             } else {
-                                emitBoxFused(uvec3(cx - 1u, uint(capY), cz - 1u), 2u, 1u, 2u, leafVox, uQuadBaseOffset, uQuadCapacity);
+                                emitBoxClamped(lxTree - 1, capY, lzTree - 1, 2, 1, 2, leafVox, uQuadBaseOffset, uQuadCapacity);
                             }
                         }
                     }
                 } else if (uVoxelStep == 2) {
-                    // LOD 1: Compact 3D tree (trunk + 2x2 crown = 9 quads!)
                     if (ly + 3 >= 32) continue;
                     emitQuadFused(2u, 1u, 2u, uvec3(cx, uint(ly + 1), cz), trunkVox, uQuadBaseOffset, uQuadCapacity);
                     emitQuadFused(3u, 1u, 2u, uvec3(cx, uint(ly + 1), cz), trunkVox, uQuadBaseOffset, uQuadCapacity);
                     emitQuadFused(4u, 1u, 2u, uvec3(cx, uint(ly + 1), cz), trunkVox, uQuadBaseOffset, uQuadCapacity);
                     emitQuadFused(5u, 1u, 2u, uvec3(cx, uint(ly + 1), cz), trunkVox, uQuadBaseOffset, uQuadCapacity);
-                    uint cH = uint(min(2, 30 - ly));
-                    emitBoxFused(uvec3(cx - 1u, uint(ly + 2), cz - 1u), 2u, cH, 2u, leafVox, uQuadBaseOffset, uQuadCapacity);
+                    emitBoxClamped(lxTree - 1, ly + 2, lzTree - 1, 2, min(2, 30 - ly), 2, leafVox, uQuadBaseOffset, uQuadCapacity);
                 } else {
-                    // LOD >= 2: 2D Crossed-Quad Tree Impostor (only 2 quads/tree, flags=2u -> 17M+ ch/s preserved!)
                     uint impH = (uVoxelStep == 4) ? 2u : 1u;
                     if (ly + int(impH) + 1 >= 32) continue;
                     emitQuadFusedFlags(2u, 1u, impH, uvec3(cx, uint(ly + 1), cz), leafVox, 2u, uQuadBaseOffset, uQuadCapacity);
@@ -511,53 +533,68 @@ void main() {
             }
         }
 
-        // 3f. Multi-Block 3D Village Houses, Towers & Modded Structures (LOD 0 & LOD 1):
-        // Emits cobblestone foundation + warm oak plank walls + stepped pitched timber roof in ~15 merged quads!
+        // 3f. Complete Multi-Block 3D Village Houses, Towers & Modded Structures (LOD 0 & LOD 1):
+        // Evaluates EVERY occupied house plot center cleanly -> zero empty foundations!
         int numStamps3f = min(stampHeader.x, 128);
-        if (numStamps3f > 0 && uVoxelStep <= 2 && (z % 4u) == 2u && z >= 4u && z <= 27u) {
-            for (uint cx = 4u; cx <= 27u; cx += 4u) {
-                uint v = sTopVoxel[cx][z];
-                uint mId = v & 0xFFFFu;
-                if (mId != 23u && mId != 5u) continue;
-                int ly = sLocalY[cx][z];
-                if (ly < 0 || ly >= 22) continue;
-                vec2 wXZ = vec2(uBrickOrigin.xz) + vec2(float(cx), float(z)) * float(uVoxelStep);
-                for (int si = 0; si < numStamps3f; si++) {
-                    vec4 pr = stamps[si].posRadius;
-                    vec2 d = wXZ - pr.xz;
-                    if (abs(d.x) > pr.w || abs(d.y) > pr.w) continue;
-                    int style = int(stamps[si].meta.y + 0.5);
-                    uint skyL = (v >> 16u) & 0xFFu;
-                    if (style == 0) {
-                        vec2 cell = floor((d + pr.w) / 11.0);
-                        vec2 local = mod(d + pr.w, 11.0) - 5.5;
-                        if (hash21(cell + stamps[si].meta.z * 97.0, uWorldSeed + 511) > 0.35
-                                && abs(local.x) <= 2.2 && abs(local.y) <= 2.2) {
-                            uint wallVox  = packVoxel(22u, skyL, 1u); // oak_planks
-                            uint roofVox  = packVoxel(21u, skyL, 1u); // oak_log timber roof
-                            uint cobVox   = packVoxel(23u, skyL, 1u); // cobblestone base
-                            uint wSz = (uVoxelStep == 1) ? 5u : 3u;
-                            uint hWall = (uVoxelStep == 1) ? 3u : 2u;
-                            uint ox = cx - (wSz >> 1u);
-                            uint oz = z  - (wSz >> 1u);
-                            emitBoxFused(uvec3(ox, uint(ly + 1), oz), wSz, 1u, wSz, cobVox, uQuadBaseOffset, uQuadCapacity);
-                            emitBoxFused(uvec3(ox, uint(ly + 2), oz), wSz, hWall, wSz, wallVox, uQuadBaseOffset, uQuadCapacity);
-                            emitBoxFused(uvec3(ox, uint(ly + 2) + hWall, oz), wSz, 1u, wSz, roofVox, uQuadBaseOffset, uQuadCapacity);
-                            if (wSz >= 3u) {
-                                emitBoxFused(uvec3(ox + 1u, uint(ly + 3) + hWall, oz + 1u), wSz - 2u, 1u, wSz - 2u, roofVox, uQuadBaseOffset, uQuadCapacity);
+        if (numStamps3f > 0 && uVoxelStep <= 2 && z == 0u) {
+            for (int si = 0; si < numStamps3f; si++) {
+                vec4 pr = stamps[si].posRadius;
+                // Quick brick AABB reject against stamp radius
+                vec2 brickMin = vec2(uBrickOrigin.xz);
+                vec2 brickMax = brickMin + vec2(float(32 * uVoxelStep));
+                if (pr.x + pr.w < brickMin.x || pr.x - pr.w > brickMax.x
+                        || pr.z + pr.w < brickMin.y || pr.z - pr.w > brickMax.y) {
+                    continue;
+                }
+                int style = int(stamps[si].meta.y + 0.5);
+                if (style == 0) {
+                    int nCells = int(ceil((pr.w * 2.0) / 13.0));
+                    for (int czIdx = 0; czIdx < nCells; czIdx++) {
+                        for (int cxIdx = 0; cxIdx < nCells; cxIdx++) {
+                            vec2 cell = vec2(float(cxIdx), float(czIdx));
+                            float plotH = hash21(cell + stamps[si].meta.z * 97.0, uWorldSeed + 511);
+                            if (plotH <= 0.30) continue;
+                            vec2 houseCenter = pr.xz - pr.w + (cell + 0.5) * 13.0;
+                            if (length(houseCenter - pr.xz) > pr.w - 3.0) continue;
+                            int hx = int(floor((houseCenter.x - float(uBrickOrigin.x)) / float(uVoxelStep)));
+                            int hz = int(floor((houseCenter.y - float(uBrickOrigin.z)) / float(uVoxelStep)));
+                            if (hx < 0 || hx > 31 || hz < 0 || hz > 31) continue;
+                            int ly = sLocalY[uint(hx)][uint(hz)];
+                            if (ly < 0 || ly >= 22) continue;
+                            uint v = sTopVoxel[uint(hx)][uint(hz)];
+                            uint skyL = (v >> 16u) & 0xFFu;
+                            uint wallVox = packVoxel(22u, skyL, 0u);
+                            uint roofVox = packVoxel(21u, skyL, 0u);
+                            uint cobVox  = packVoxel(23u, skyL, 0u);
+                            bool isChurch = (plotH > 0.88);
+                            int wX = (uVoxelStep == 1) ? (isChurch ? 5 : (5 + int(plotH > 0.60) * 2)) : 3;
+                            int wZ = (uVoxelStep == 1) ? (isChurch ? 5 : 5) : 3;
+                            int hWall = (uVoxelStep == 1) ? (isChurch ? 7 : 3) : (isChurch ? 4 : 2);
+                            int ox = hx - (wX >> 1);
+                            int oz = hz - (wZ >> 1);
+                            emitBoxClamped(ox, ly + 1, oz, wX, 1, wZ, cobVox, uQuadBaseOffset, uQuadCapacity);
+                            emitBoxClamped(ox, ly + 2, oz, wX, hWall, wZ, isChurch ? cobVox : wallVox, uQuadBaseOffset, uQuadCapacity);
+                            emitBoxClamped(ox, ly + 2 + hWall, oz, wX, 1, wZ, roofVox, uQuadBaseOffset, uQuadCapacity);
+                            if (wX >= 3 && wZ >= 3) {
+                                emitBoxClamped(ox + 1, ly + 3 + hWall, oz + 1, wX - 2, 1, wZ - 2, roofVox, uQuadBaseOffset, uQuadCapacity);
                             }
-                            break;
                         }
-                    } else if (abs(d.x) <= 3.0 && abs(d.y) <= 3.0) {
-                        uint matMain = (style == 2) ? 5u : 23u;
-                        uint matTop  = (style == 2) ? 5u : 21u;
-                        uint wSz = (uVoxelStep == 1) ? 5u : 3u;
-                        uint hBld = uint(min(int(stamps[si].meta.x) / uVoxelStep, 30 - ly));
-                        if (hBld >= 2u) {
-                            emitBoxFused(uvec3(cx - (wSz >> 1u), uint(ly + 1), z - (wSz >> 1u)), wSz, hBld - 1u, wSz, packVoxel(matMain, skyL, 1u), uQuadBaseOffset, uQuadCapacity);
-                            emitBoxFused(uvec3(cx - (wSz >> 1u), uint(ly) + hBld, z - (wSz >> 1u)), wSz, 1u, wSz, packVoxel(matTop, skyL, 1u), uQuadBaseOffset, uQuadCapacity);
-                        }
-                        break;
+                    }
+                } else {
+                    int hx = int(floor((pr.x - float(uBrickOrigin.x)) / float(uVoxelStep)));
+                    int hz = int(floor((pr.z - float(uBrickOrigin.z)) / float(uVoxelStep)));
+                    if (hx < 0 || hx > 31 || hz < 0 || hz > 31) continue;
+                    int ly = sLocalY[uint(hx)][uint(hz)];
+                    if (ly < 0 || ly >= 22) continue;
+                    uint v = sTopVoxel[uint(hx)][uint(hz)];
+                    uint skyL = (v >> 16u) & 0xFFu;
+                    uint matMain = (style == 2) ? 5u : 23u;
+                    uint matTop  = (style == 2) ? 5u : 21u;
+                    int wSz = (uVoxelStep == 1) ? 7 : 4;
+                    int hBld = min(int(stamps[si].meta.x) / uVoxelStep, 30 - ly);
+                    if (hBld >= 2) {
+                        emitBoxClamped(hx - (wSz >> 1), ly + 1, hz - (wSz >> 1), wSz, hBld - 1, wSz, packVoxel(matMain, skyL, 0u), uQuadBaseOffset, uQuadCapacity);
+                        emitBoxClamped(hx - (wSz >> 1), ly + hBld, hz - (wSz >> 1), wSz, 1, wSz, packVoxel(matTop, skyL, 0u), uQuadBaseOffset, uQuadCapacity);
                     }
                 }
             }

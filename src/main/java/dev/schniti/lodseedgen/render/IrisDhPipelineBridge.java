@@ -665,6 +665,7 @@ public final class IrisDhPipelineBridge {
                 flat out uint vLodMatId;
                 flat out uint vLodTintFlags;
                 flat out uint vLodFlags;
+                flat out uint vLodBiomeId;
                 out vec3 vLodTintColor;
                 out float vLodSkyLight;
 
@@ -736,6 +737,7 @@ public final class IrisDhPipelineBridge {
                     uvec2 sz = uvec2(((lo >> 3u) & 31u) + 1u, ((lo >> 8u) & 31u) + 1u);
                     uvec3 lpos = uvec3((lo >> 13u) & 31u, (lo >> 18u) & 31u, (lo >> 23u) & 31u);
                     uint matId = ((lo >> 28u) & 15u) | ((hi & 4095u) << 4u);
+                    uint biomeId = (hi >> 12u) & 511u;
                     uint light = (hi >> 21u) & 255u;
                     uint qFlags = (hi >> 29u) & 7u;
 
@@ -770,6 +772,7 @@ public final class IrisDhPipelineBridge {
                     vLodMatId = matId;
                     vLodTintFlags = tintFlags;
                     vLodFlags = qFlags;
+                    vLodBiomeId = biomeId;
                     vLodTintColor = albedo.rgb;
                     vLodSkyLight = clamp(float((light >> 4u) & 15u) * (1.0 / 15.0), 0.35, 1.0);
                 }
@@ -788,8 +791,22 @@ public final class IrisDhPipelineBridge {
                 flat in uint vLodMatId;
                 flat in uint vLodTintFlags;
                 flat in uint vLodFlags;
+                flat in uint vLodBiomeId;
                 in vec3 vLodTintColor;
                 in float vLodSkyLight;
+
+                // Exact Minecraft biome grass colormap tints (0=Plains, 1=Forest, 2=Taiga, 3=Snowy, 4=Savanna, 5=Desert, 6=Jungle, 7=Swamp, 8=DarkForest)
+                const vec3 LOD_BIOME_GRASS[9] = vec3[9](
+                    vec3(0.569, 0.741, 0.349), // 0: Plains #91BD59
+                    vec3(0.475, 0.753, 0.353), // 1: Forest / Birch #79C05A
+                    vec3(0.525, 0.718, 0.514), // 2: Taiga / Cool Hills #86B783
+                    vec3(0.502, 0.706, 0.592), // 3: Snowy Plains #80B497
+                    vec3(0.749, 0.718, 0.333), // 4: Savanna #BFB755
+                    vec3(0.749, 0.718, 0.333), // 5: Desert #BFB755
+                    vec3(0.349, 0.788, 0.235), // 6: Jungle #59C93C
+                    vec3(0.416, 0.439, 0.224), // 7: Swamp #6A7039
+                    vec3(0.314, 0.478, 0.196)  // 8: Dark Forest #507A32
+                );
                 layout(std430, binding = 4) readonly buffer LodMatUvTable { vec4 lodMatUvs[]; };
                 uniform sampler2D uLodBlockAtlas;
                 uniform vec3 uLodCameraPos;
@@ -877,13 +894,13 @@ public final class IrisDhPipelineBridge {
                             vec4 uvRect = lodMatUvs[min(sampleMat, 1023u)];
                             vec3 texRgb = vec3(0.62);
                             float distM = length(vLodWorldPos - uLodCameraPos);
-                            // Soft stochastic density fade for crossed-quad flora between 160m..300m (keeps lush meadows with zero hard cutoff!)
+                            // Extended lush grass & wildflower clutter reach out to 480m with soft stochastic fade (240m..480m)!
                             if (isClutter) {
-                                if (distM > 300.0) {
+                                if (distM > 480.0) {
                                     discard;
                                 }
-                                if (distM > 160.0) {
-                                    float keepProb = 1.0 - smoothstep(160.0, 300.0, distM);
+                                if (distM > 240.0) {
+                                    float keepProb = 1.0 - smoothstep(240.0, 480.0, distM);
                                     float cellH = fract(sin(dot(floor(vLodWorldPos.xz), vec2(12.9898, 78.233))) * 43758.5453);
                                     if (cellH > keepProb) {
                                         discard;
@@ -924,31 +941,30 @@ public final class IrisDhPipelineBridge {
                             } else if (isClutter) {
                                 discard;
                             }
+                            vec3 biomeGrass = LOD_BIOME_GRASS[min(vLodBiomeId, 8u)];
                             if (vLodMatId == 25u) {
-                                adjusted_color = clamp(texRgb * vec3(0.569, 0.741, 0.349) * 0.92, 0.0, 1.0);
+                                adjusted_color = clamp(texRgb * biomeGrass * 0.94, 0.0, 1.0);
                             } else if (vLodMatId == 26u || vLodMatId == 27u || vLodMatId == 28u) {
                                 adjusted_color = clamp(texRgb * 0.96, 0.0, 1.0);
                             } else if (isGrassSide) {
-                                vec3 grassTint = (vLodMatId == 20u) ? vec3(0.45, 0.62, 0.32) : vec3(0.569, 0.741, 0.349);
-                                vec3 lipCol = clamp(texRgb * grassTint * 1.12, 0.0, 1.0);
+                                vec3 lipCol = clamp(texRgb * biomeGrass * 1.12, 0.0, 1.0);
                                 vec3 dirtCol = clamp(texRgb * 1.04, 0.0, 1.0);
                                 vec3 nearSide = (tileUv.y < 0.22) ? lipCol : dirtCol;
                                 vec3 farSide = mix(dirtCol, lipCol, 0.22);
                                 adjusted_color = mix(farSide, nearSide, smoothstep(220.0, 64.0, distM));
-                            } else if (vLodMatId == 2u) {
-                                // Multi-scale natural meadow richness: 1-block micro variation up close + smooth 24-block biome meadow wave at distance!
+                            } else if (vLodMatId == 2u || vLodMatId == 20u) {
                                 float microHash = 0.96 + 0.08 * fract(sin(dot(floor(vLodWorldPos.xz), vec2(12.9898, 78.233))) * 43758.5453);
                                 float macroWave = 0.965 + 0.035 * sin(vLodWorldPos.x * 0.045) * cos(vLodWorldPos.z * 0.045);
                                 float micro = mix(macroWave, microHash, smoothstep(180.0, 48.0, distM));
-                                adjusted_color = clamp(texRgb * vec3(0.569, 0.741, 0.349) * micro, 0.0, 1.0);
-                            } else if (vLodMatId == 20u) {
-                                adjusted_color = clamp(texRgb * vec3(0.45, 0.62, 0.32), 0.0, 1.0);
+                                adjusted_color = clamp(texRgb * biomeGrass * micro, 0.0, 1.0);
                             } else if (vLodMatId == 5u) {
                                 adjusted_color = clamp(texRgb * vec3(0.98, 0.96, 0.90), 0.0, 1.0);
                             } else if (vLodMatId == 3u) {
                                 adjusted_color = clamp(texRgb * vec3(0.92, 0.95, 0.98), 0.0, 1.0);
                             } else if (vLodMatId == 16u || vLodMatId == 17u || vLodMatId == 18u) {
-                                adjusted_color = clamp(texRgb * vLodTintColor * 1.45, 0.0, 1.0);
+                                vec3 leafTint = (vLodMatId == 17u) ? vec3(0.38, 0.60, 0.38)
+                                              : ((vLodMatId == 18u) ? vec3(0.50, 0.65, 0.33) : biomeGrass * 0.86);
+                                adjusted_color = clamp(texRgb * leafTint * 1.18, 0.0, 1.0);
                             } else if (vLodMatId == 24u) {
                                 adjusted_color = clamp(texRgb * vec3(0.32, 0.56, 0.28), 0.0, 1.0);
                             } else {

@@ -191,6 +191,22 @@ Strict scientific discipline: **Hypothesis → Single Experiment → Measure (`C
 - **Visual Verification:** Forest grid lanes 100% eliminated, 1km snowy peaks show crisp rocky crags instead of giant Lego blocks, and meadows stay lush, textured, and rock-solid black in the flicker heatmap.
 - **Decision:** **KEEP** (Massive visual quality leap + lowest flicker yet + identical `171–174 FPS`!).
 
+---
+
+## Iteration 77 — Zero Brick-Border Forest Lanes + Real 9-Biome Grass/Foliage Colormap + Authentic Stony Peaks Snowline + Complete 3D Village Plots + 480m Clutter Reach
+- **Root Causes Fixed (`lod_heightfield_fused.comp` + `IrisDhPipelineBridge.java`):**
+  1. **Straight forest lanes ("firebreaks"):** Skipping `cx/z < 2` and `> 29` created a 4-voxel tree-free highway at every 32-voxel brick border. Fixed with world-aligned tree cells spanning all `0..31` columns + `emitBoxClamped` canopies -> **100% seamless wild forests across the entire horizon**.
+  2. **Empty village waffle grid:** Replaced the `11×11` gray gravel grid with clean village crossroads, wheat/hay farm plots, and direct per-plot 3D houses + church towers on every occupied plot.
+  3. **Overly white tabletop mountains:** Raised temperate snowline from `Y=106 -> 148` (keeping cold `tp < -0.18` snow above `Y=96`) and gave temperate high hills (`Y=114..148`) authentic Minecraft Stony Peaks / gravel crags.
+  4. **Biome-specific grass & foliage tints:** Encoded 9 exact Minecraft biome colormap tints (`Plains`, `Forest/Birch`, `Taiga`, `Snowy`, `Savanna`, `Desert`, `Jungle`, `Swamp`, `Dark Forest`) into each quad's existing 9-bit `biomeId` (zero extra VRAM) and applied exact `grass.png` / `foliage.png` tints in `IrisDhPipelineBridge.java`.
+  5. **Extended grass & wildflower reach:** Pushed crossed-quad flora out to **`480m`** (soft stochastic fade `240m..480m`).
+- **Measured Result (Full 1M-Block Benchmark):**
+  - `LOD 0`: **`PSNR 17.17 -> 17.69 dB`**, **`MAE 16.45 -> 15.36 / 255`** (-1.09 MAE!)
+  - `LOD 1`: **`PSNR 15.66 -> 15.74 dB`**, **`MAE 21.65 -> 21.44 / 255`**, **`170 FPS`**
+  - `LOD 2`: **`PSNR 15.61 -> 15.68 dB`**, **`MAE 22.68 -> 22.04 / 255`**
+  - `1M-Block Panorama (17,496 bricks, pending=0)`: **`172 FPS`** | `Telephoto Mountain LOD 1 & 2`: **`174 FPS`**, zero GL errors!
+- **Decision:** **KEEP** (Every single visual flaw in `iter76/bench_5_horizon_500m.png` eliminated while improving PSNR/MAE across all LODs at `172–174 FPS`!).
+
 
 
 
