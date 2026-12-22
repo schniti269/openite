@@ -61,6 +61,12 @@ public final class GpuBiomeLutExtractor implements AutoCloseable {
 
     private int biomeSsboId = 0;
     private boolean hasBiomeLut = false;
+    private final Map<Biome, Integer> liveBiomeIndex = new java.util.concurrent.ConcurrentHashMap<>();
+
+    public int lookupBiomeIdx(Biome biome) {
+        if (biome == null) return 0;
+        return liveBiomeIndex.getOrDefault(biome, 0);
+    }
 
     public void initGpuBuffer() {
         if (biomeSsboId == 0) {
@@ -151,6 +157,8 @@ public final class GpuBiomeLutExtractor implements AutoCloseable {
             }
             buf.flip();
             GL46.glNamedBufferSubData(biomeSsboId, 0L, buf);
+            liveBiomeIndex.clear();
+            liveBiomeIndex.putAll(biomeToIdx);
             hasBiomeLut = true;
             double ms = (System.nanoTime() - t0) / 1_000_000.0;
             LodSeedGenClient.LOGGER.info("Baked mod-agnostic GPU 5D Biome LUT ({} unique biomes, {} entries, dimType={}) in {} ms",

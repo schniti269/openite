@@ -87,6 +87,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
     private static GpuStructureStampExtractor gpuStructureExtractor;
     private static dev.schniti.lodseedgen.worldgen.GpuBiomeLutExtractor gpuBiomeExtractor;
     private static RealWorldgenBrickSampler realWorldgenSampler;
+    private static dev.schniti.lodseedgen.worldgen.RealChunkBrickMesher realChunkMesher;
 
     private static KeyMapping openConfigKey;
     private static KeyMapping toggleHudKey;
@@ -116,6 +117,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
         octreeManager = new LodOctreeManager(config, ComputeTerrainPipeline.DEFAULT_MAX_RESIDENT_BRICKS);
         deltaStore = new ZstdDeltaBrickStore(Path.of("lodseedgen-cache"));
         realWorldgenSampler = new RealWorldgenBrickSampler();
+        realChunkMesher = new dev.schniti.lodseedgen.worldgen.RealChunkBrickMesher();
         activeWorldgenPipeline = new DefaultDimensionWorldgenPipeline(
                 activeDimensionId,
                 DimensionWorldgenPipeline.Tier1Backend.GPU_COMPILED_GLSL,
@@ -145,6 +147,9 @@ public final class LodSeedGenClient implements ClientModInitializer {
             if (realWorldgenSampler != null) {
                 realWorldgenSampler.setActiveLevel(null);
             }
+            if (realChunkMesher != null) {
+                realChunkMesher.setActiveLevel(null);
+            }
             if (octreeManager != null) {
                 octreeManager.clear();
             }
@@ -154,9 +159,8 @@ public final class LodSeedGenClient implements ClientModInitializer {
         });
 
         ClientChunkEvents.CHUNK_LOAD.register((level, chunk) -> {
-            if (activeWorldgenPipeline != null && chunk != null) {
-                activeWorldgenPipeline.onRealChunkReady(
-                        chunk.getPos().x(), chunk.getPos().z(), BrickProvenance.REAL_CACHED);
+            if (chunk != null && realChunkMesher != null && octreeManager != null && octreeManager.getForceLod() < 0) {
+                realChunkMesher.onClientChunkLoaded(level, chunk.getPos().x(), chunk.getPos().z());
             }
         });
 
@@ -417,6 +421,8 @@ public final class LodSeedGenClient implements ClientModInitializer {
         if (dev.schniti.lodseedgen.render.IrisDhPipelineBridge.isRenderSuppressedForReference()) {
             return;
         }
+        // Upload lossless 1x1x1 visited real-chunk bricks into Zone 2 VRAM (eliminates real-to-LOD0 tree/terrain popping!)
+        pumpRealChunkUploads();
         if (activeWorldgenPipeline.getActiveTier1Backend() != DimensionWorldgenPipeline.Tier1Backend.GPU_COMPILED_GLSL) {
             return;
         }
@@ -455,6 +461,10 @@ public final class LodSeedGenClient implements ClientModInitializer {
             Long nextKey = octreeManager.pollNextGenTask();
             if (nextKey == null) {
                 break;
+            }
+            BrickState existingSt = octreeManager.getBrickState(nextKey);
+            if (existingSt != null && existingSt.provenance.rank >= BrickProvenance.REAL_CACHED.rank) {
+                continue; // Never overwrite lossless visited real-chunk geometry with SeedGen!
             }
             int slot = acquireOrEvictSlot(nextKey);
             if (slot < 0) {
@@ -541,6 +551,35 @@ public final class LodSeedGenClient implements ClientModInitializer {
             double genMs = (System.nanoTime() - tGenStart) / 1_000_000.0;
             lastGenBatchMs = genMs;
             lastGenChunksPerSec = (genMs > 0.001) ? (long) (batchWorldChunks / (genMs / 1000.0)) : 0L;
+        }
+    }
+
+    private static void pumpRealChunkUploads() {
+        if (realChunkMesher == null || octreeManager == null || octreeManager.getForceLod() >= 0
+                || brickPool == null || quadAllocator == null || brickMetaTable == null) {
+            return;
+        }
+        long nowMs = System.currentTimeMillis();
+        for (int i = 0; i < 24; i++) {
+            var done = realChunkMesher.pollCompleted();
+            if (done == null) break;
+            long key = done.brickKey();
+            long[] quads = done.quads();
+            int slot = acquireOrEvictSlot(key);
+            if (slot < 0) break;
+            if (quads.length > 0) {
+                long byteOffset = (long) slot * UnifiedLodRenderer.MAX_QUADS_PER_BRICK * Long.BYTES;
+                GL46.glNamedBufferSubData(quadAllocator.getQuadPoolSsboId(), byteOffset, quads);
+            }
+            octreeManager.promoteBrick(key, BrickProvenance.REAL_CACHED, Integer.MAX_VALUE);
+            BrickState state = octreeManager.getBrickState(key);
+            if (state != null) {
+                state.voxelSlot = slot;
+                state.firstPageTableIndex = slot * PAGES_PER_BRICK;
+                state.quadCount = quads.length;
+                state.fadeStartMs = nowMs;
+                brickMetaTable.uploadBrick(slot, state, true);
+            }
         }
     }
 
@@ -1566,6 +1605,10 @@ public final class LodSeedGenClient implements ClientModInitializer {
             LOGGER.warn("NoiseRouter GPU AST compile failed; using 5-channel GPU noise fallback: {}", t.getMessage());
             gpuNoiseExtractor.extractAndUpload(serverLevel);
         }
+    }
+
+    public static int lookupLiveBiomeIdx(net.minecraft.world.level.biome.Biome biome) {
+        return (gpuBiomeExtractor != null) ? gpuBiomeExtractor.lookupBiomeIdx(biome) : 0;
     }
 
     public static String getDebugHudLine() {

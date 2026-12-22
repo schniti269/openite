@@ -35,6 +35,10 @@ public final class LodOctreeManager {
     private int forceLod = -1;
     private int activeRingR = 18; // Dynamically scales 18..26 from live screen-space angular FOV (zoom mods / spyglass!)
 
+    public int getForceLod() {
+        return forceLod;
+    }
+
     public void setForceLod(int lod) {
         this.forceLod = lod;
     }
@@ -170,7 +174,9 @@ public final class LodOctreeManager {
                 candidates.add(s);
             }
         }
-        candidates.sort(Comparator.comparingLong(s -> s.lastTouchedFrame));
+        // Evict unvisited SeedGen bricks FIRST so visited lossless REAL_CACHED bricks stay resident in Zone 2 VRAM!
+        candidates.sort(Comparator.comparingInt((BrickState s) -> s.provenance.rank)
+                .thenComparingLong(s -> s.lastTouchedFrame));
         int evicted = 0;
         for (int i = 0; i < Math.min(excess, candidates.size()); i++) {
             BrickState victim = candidates.get(i);
