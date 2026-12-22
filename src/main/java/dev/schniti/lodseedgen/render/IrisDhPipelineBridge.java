@@ -657,7 +657,7 @@ public final class IrisDhPipelineBridge {
                 out vec3 vLodTintColor;
                 out float vLodSkyLight;
 
-                vec3 lodExpandCorner(uint face, uvec3 pos, uvec2 sz, uint corner, uint matId) {
+                vec3 lodExpandCorner(uint face, uvec3 pos, uvec2 sz, uint corner, uint matId, uint qFlags) {
                     float cu = float((corner == 1u || corner == 2u) ? 1u : 0u);
                     float cv = float((corner == 2u || corner == 3u) ? 1u : 0u);
                     float w = float(sz.x);
@@ -667,6 +667,11 @@ public final class IrisDhPipelineBridge {
                     if (matId == 25u || matId == 26u || matId == 27u) {
                         if (face == 2u) return p + vec3(0.15 + 0.70 * cu, cv * 0.85, 0.15 + 0.70 * cu);
                         if (face == 4u) return p + vec3(0.85 - 0.70 * cu, cv * 0.85, 0.15 + 0.70 * cu);
+                    }
+                    // 2D Crossed-Quad Tree Impostors for LOD >= 2 (flags bit 1 = double-sided crossed billboard!)
+                    if ((qFlags & 2u) != 0u) {
+                        if (face == 2u) return p + vec3(cu * w, cv * h, cu * w);
+                        if (face == 4u) return p + vec3((1.0 - cu) * w, cv * h, cu * w);
                     }
                     if (face == 0u) return p + vec3(cu * w, 0.0, cv * h);
                     if (face == 1u) return p + vec3(cu * w, 1.0, (1.0 - cv) * h);
@@ -688,7 +693,7 @@ public final class IrisDhPipelineBridge {
                 int lodMapDhMaterial(uint matId) {
                     if (matId == 2u || matId == 20u) return 13; // DH_BLOCK_GRASS
                     if (matId == 16u || matId == 17u || matId == 18u || matId == 24u) return 1; // DH_BLOCK_LEAVES
-                    if (matId == 21u || matId == 22u) return 3; // DH_BLOCK_WOOD
+                    if (matId == 21u || matId == 22u || matId == 29u) return 3; // DH_BLOCK_WOOD
                     if (matId == 5u) return 9; // DH_BLOCK_SAND
                     if (matId == 3u) return 8; // DH_BLOCK_SNOW
                     if (matId == 4u || matId == 14u) return 12; // DH_BLOCK_WATER
@@ -721,9 +726,10 @@ public final class IrisDhPipelineBridge {
                     uvec3 lpos = uvec3((lo >> 13u) & 31u, (lo >> 18u) & 31u, (lo >> 23u) & 31u);
                     uint matId = ((lo >> 28u) & 15u) | ((hi & 4095u) << 4u);
                     uint light = (hi >> 21u) & 255u;
+                    uint qFlags = (hi >> 29u) & 7u;
 
                     float scale = float(1 << b.originAndLod.w);
-                    vec3 localPos = lodExpandCorner(face, lpos, sz, corner, matId) * scale;
+                    vec3 localPos = lodExpandCorner(face, lpos, sz, corner, matId, qFlags) * scale;
                     vec3 worldPos = vec3(b.originAndLod.xyz) + localPos;
                     // Keep ocean water top surface 100% flush with MC fluid height (62 + 8/9 = 62.8889) across ALL LOD rings!
                     if (matId == 4u && face == 1u) {
@@ -740,7 +746,7 @@ public final class IrisDhPipelineBridge {
                     uint tintFlags = (m.y >> 8u) & 0xFFu;
 
                     _vert_position = worldPos - uLodCameraPos;
-                    _vert_normal = (matId == 25u || matId == 26u || matId == 27u) ? vec3(0.0, 1.0, 0.0) : LOD_FACE_NORMALS[min(face, 5u)];
+                    _vert_normal = (matId == 25u || matId == 26u || matId == 27u || (qFlags & 2u) != 0u) ? vec3(0.0, 1.0, 0.0) : LOD_FACE_NORMALS[min(face, 5u)];
                     dhMaterialId = lodMapDhMaterial(matId);
                     _vert_tex_light_coord = vec2(0.5 / 16.0, 15.5 / 16.0);
                     vec3 vertRgb = (matId == 4u) ? (albedo.rgb * 0.69) : albedo.rgb;

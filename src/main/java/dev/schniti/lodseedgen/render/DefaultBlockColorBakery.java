@@ -66,6 +66,11 @@ public final class DefaultBlockColorBakery implements BlockColorBakery, AutoClos
         p[22] = packMaterial(162, 130,  78, 255,   0, 0, 0); // oak_planks (structures)
         p[23] = packMaterial(127, 127, 127, 255,   0, 0, 0); // cobblestone (structures)
         p[24] = packMaterial( 58, 108,  46, 255,   0, 2, 0); // underwater kelp/seagrass
+        p[25] = packMaterial(145, 189,  89, 255,   0, 1, 1); // short_grass (#91BD59 grass tint)
+        p[26] = packMaterial(248, 226,  56, 255,   0, 0, 1); // dandelion
+        p[27] = packMaterial(226,  48,  42, 255,   0, 0, 1); // poppy
+        p[28] = packMaterial(216, 128,  32, 255,   0, 0, 0); // pumpkin_side
+        p[29] = packMaterial(228, 225, 218, 255,   0, 0, 0); // birch_log (white birch bark)
         return p;
     }
 

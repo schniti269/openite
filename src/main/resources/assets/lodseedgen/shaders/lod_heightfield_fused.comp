@@ -133,11 +133,11 @@ uint packVoxel(uint matId, uint light, uint biomeId) {
     return (matId & 0xFFFFu) | ((light & 0xFFu) << 16u) | ((biomeId & 0xFFu) << 24u);
 }
 
-void emitQuadFused(uint face, uint w, uint h, uvec3 pos, uint voxel, uint quadBaseOffset, uint quadCapacity) {
+void emitQuadFusedFlags(uint face, uint w, uint h, uvec3 pos, uint voxel, uint extraFlags, uint quadBaseOffset, uint quadCapacity) {
     uint matId = voxel & 0xFFFFu;
     uint light = (voxel >> 16u) & 0xFFu;
     uint biomeId = (voxel >> 24u) & 0xFFu;
-    uint flags = (matId == 4u || matId == 14u) ? 1u : 0u;
+    uint flags = ((matId == 4u || matId == 14u) ? 1u : 0u) | extraFlags;
 
     uvec4 activeBallot = subgroupBallot(true);
     uint warpCount = subgroupBallotBitCount(activeBallot);
@@ -153,6 +153,19 @@ void emitQuadFused(uint face, uint w, uint h, uvec3 pos, uint voxel, uint quadBa
     if (outIdx < quadCapacity) {
         quads[quadBaseOffset + outIdx] = packLodQuad(face, w, h, pos, matId, biomeId, light, flags);
     }
+}
+
+void emitQuadFused(uint face, uint w, uint h, uvec3 pos, uint voxel, uint quadBaseOffset, uint quadCapacity) {
+    emitQuadFusedFlags(face, w, h, pos, voxel, 0u, quadBaseOffset, quadCapacity);
+}
+
+void emitBoxFused(uvec3 pos, uint dx, uint dy, uint dz, uint voxel, uint quadBaseOffset, uint quadCapacity) {
+    // Emit top (+Y) and 4 vertical side faces (N, S, W, E) as merged quads (only 5 quads per box!)
+    emitQuadFused(1u, dx, dz, uvec3(pos.x, pos.y + dy - 1u, pos.z), voxel, quadBaseOffset, quadCapacity);
+    emitQuadFused(2u, dx, dy, uvec3(pos.x, pos.y, pos.z), voxel, quadBaseOffset, quadCapacity);
+    emitQuadFused(3u, dx, dy, uvec3(pos.x, pos.y, pos.z + dz - 1u), voxel, quadBaseOffset, quadCapacity);
+    emitQuadFused(4u, dz, dy, uvec3(pos.x, pos.y, pos.z), voxel, quadBaseOffset, quadCapacity);
+    emitQuadFused(5u, dz, dy, uvec3(pos.x + dx - 1u, pos.y, pos.z), voxel, quadBaseOffset, quadCapacity);
 }
 
 void main() {
@@ -265,23 +278,6 @@ void main() {
                         matId = (style == 2) ? 5u : 23u;
                         stamped = true;
                         break;
-                    }
-                }
-            }
-            // Lightweight biome-accurate canopy crown height bump on forested hills
-            if (!stamped && sy > seaLevel + 2.0 && sy < 116.0 && hm > -0.18 && tp > -0.50 && tp < 0.68) {
-                float cellSz = max(7.0, float(uVoxelStep) * 3.0);
-                vec2 cellId = floor(worldXZ / cellSz);
-                float spawnH = hash21(cellId, uWorldSeed + 991);
-                float forestDensity = (hm < 0.08) ? clamp(0.015 + (hm + 0.18) * 0.08, 0.01, 0.04)
-                                                  : clamp(0.28 + hm * 0.65, 0.25, 0.72);
-                if (spawnH < forestDensity) {
-                    vec2 jitter = vec2(hash21(cellId + 13.7, uWorldSeed + 123), hash21(cellId + 41.3, uWorldSeed + 456));
-                    vec2 dTree = worldXZ - (cellId + 0.25 + 0.50 * jitter) * cellSz;
-                    float crownR = max(2.2, float(uVoxelStep) * 0.95);
-                    if (dot(dTree, dTree) <= crownR * crownR) {
-                        finalY = sy + 5.0;
-                        matId = (tp < -0.15) ? 17u : ((tp > 0.25) ? 18u : 16u);
                     }
                 }
             }
@@ -404,6 +400,79 @@ void main() {
                     emitQuadFused(1u, 1u, 1u, uvec3(cx, uint(ly + 1), z), pVox, uQuadBaseOffset, uQuadCapacity);
                     emitQuadFused(2u, 1u, 1u, uvec3(cx, uint(ly + 1), z), pVox, uQuadBaseOffset, uQuadCapacity);
                     emitQuadFused(4u, 1u, 1u, uvec3(cx, uint(ly + 1), z), pVox, uQuadBaseOffset, uQuadCapacity);
+                }
+            }
+        }
+
+        // 3e. Shaped Multi-Species 3D Trees (LOD 0 & LOD 1) + 2D Crossed-Quad Tree Impostors (LOD >= 2)!
+        // Emits visible white birch / oak / spruce trunks + tiered canopies cleanly above sLocalY (zero heightfield distortion!).
+        uint tStep = (uVoxelStep == 1) ? 5u : ((uVoxelStep == 2) ? 3u : 2u);
+        if ((z % tStep) == (tStep >> 1u) && z >= 2u && z <= 29u) {
+            for (uint cx = (tStep >> 1u); cx <= 29u; cx += tStep) {
+                if (cx < 2u) continue;
+                int ly = sLocalY[cx][z];
+                if (ly < 0 || ly >= 25) continue;
+                uint v = sTopVoxel[cx][z];
+                uint mId = v & 0xFFFFu;
+                if (mId != 2u && mId != 20u) continue;
+                float sy = sSurfY[cx][z];
+                if (sy <= seaLevel + 2.0 || sy >= 118.0) continue;
+
+                float tp = sTemp[cx >> 2u][z >> 2u];
+                float hm = sHum[cx >> 2u][z >> 2u];
+                if (tp < -0.50 || tp > 0.68) continue;
+
+                // Accurate MC multi-noise Forest/Birch/Taiga density curve (no artificial cliff at hm=0.08!)
+                float forestDensity = (hm > -0.14)
+                        ? clamp(0.24 + (hm + 0.14) * 1.35, 0.20, 0.78)
+                        : clamp(0.03 + (hm + 0.35) * 0.12, 0.01, 0.06);
+
+                vec2 wXZ = vec2(uBrickOrigin.xz) + vec2(float(cx), float(z)) * float(uVoxelStep);
+                vec2 cellId = floor(wXZ / (float(tStep) * float(uVoxelStep)));
+                float spawnH = hash21(cellId, uWorldSeed + 991);
+                if (spawnH >= forestDensity) continue;
+
+                float spH = hash21(cellId + 71.3, uWorldSeed + 2027);
+                uint skyLight = (v >> 16u) & 0xFFu;
+                bool isSpruce = (tp < -0.15);
+                bool isBirch  = (!isSpruce && spH < 0.48);
+                uint leafMat  = isSpruce ? 17u : (isBirch ? 18u : 16u);
+                uint trunkMat = isBirch ? 29u : 21u;
+                uint leafVox  = packVoxel(leafMat, skyLight, 1u);
+                uint trunkVox = packVoxel(trunkMat, max(skyLight - 0x20u, 0xA0u), 1u);
+
+                if (uVoxelStep == 1) {
+                    // LOD 0: Full 3D multi-species tree with visible trunk + 2/3-tier shaped canopy (14 quads total!)
+                    uint th = isSpruce ? 2u : (3u + uint(spH > 0.72));
+                    if (ly + int(th) + 4 >= 32) continue;
+                    // Trunk (4 vertical faces)
+                    emitQuadFused(2u, 1u, th, uvec3(cx, uint(ly + 1), z), trunkVox, uQuadBaseOffset, uQuadCapacity);
+                    emitQuadFused(3u, 1u, th, uvec3(cx, uint(ly + 1), z), trunkVox, uQuadBaseOffset, uQuadCapacity);
+                    emitQuadFused(4u, 1u, th, uvec3(cx, uint(ly + 1), z), trunkVox, uQuadBaseOffset, uQuadCapacity);
+                    emitQuadFused(5u, 1u, th, uvec3(cx, uint(ly + 1), z), trunkVox, uQuadBaseOffset, uQuadCapacity);
+                    // Lower wide crown tier (3x3 x 2 high)
+                    emitBoxFused(uvec3(cx - 1u, uint(ly + 1) + th, z - 1u), 3u, 2u, 3u, leafVox, uQuadBaseOffset, uQuadCapacity);
+                    if (isSpruce) {
+                        // Conical spruce mid + tip
+                        emitBoxFused(uvec3(cx, uint(ly + 3) + th, z), 1u, 2u, 1u, leafVox, uQuadBaseOffset, uQuadCapacity);
+                    } else {
+                        // Rounded oak/birch upper crown cap (2x2 x 1 high)
+                        emitBoxFused(uvec3(cx - 1u, uint(ly + 3) + th, z - 1u), 2u, 1u, 2u, leafVox, uQuadBaseOffset, uQuadCapacity);
+                    }
+                } else if (uVoxelStep == 2) {
+                    // LOD 1: Compact 3D tree (trunk + 2x2 crown = 9 quads!)
+                    if (ly + 4 >= 32) continue;
+                    emitQuadFused(2u, 1u, 2u, uvec3(cx, uint(ly + 1), z), trunkVox, uQuadBaseOffset, uQuadCapacity);
+                    emitQuadFused(3u, 1u, 2u, uvec3(cx, uint(ly + 1), z), trunkVox, uQuadBaseOffset, uQuadCapacity);
+                    emitQuadFused(4u, 1u, 2u, uvec3(cx, uint(ly + 1), z), trunkVox, uQuadBaseOffset, uQuadCapacity);
+                    emitQuadFused(5u, 1u, 2u, uvec3(cx, uint(ly + 1), z), trunkVox, uQuadBaseOffset, uQuadCapacity);
+                    emitBoxFused(uvec3(cx - 1u, uint(ly + 2), z - 1u), 2u, 2u, 2u, leafVox, uQuadBaseOffset, uQuadCapacity);
+                } else {
+                    // LOD >= 2: 2D Crossed-Quad Tree Impostor (only 2 quads/tree, flags=2u -> 16M+ ch/s preserved!)
+                    uint impH = (uVoxelStep == 4) ? 2u : 1u;
+                    if (ly + int(impH) + 1 >= 32) continue;
+                    emitQuadFusedFlags(2u, 1u, impH, uvec3(cx, uint(ly + 1), z), leafVox, 2u, uQuadBaseOffset, uQuadCapacity);
+                    emitQuadFusedFlags(4u, 1u, impH, uvec3(cx, uint(ly + 1), z), leafVox, 2u, uQuadBaseOffset, uQuadCapacity);
                 }
             }
         }

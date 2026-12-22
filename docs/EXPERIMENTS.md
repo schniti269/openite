@@ -128,6 +128,20 @@ Strict scientific discipline: **Hypothesis → Single Experiment → Measure (`C
   - **Speed Guardrails:** `LOD 0 = 1,304,347 ch/s (0.59 ms)` | `LOD 1 = 5,025,125 ch/s (0.61 ms)` | `LOD 2 = 17,130,620 ch/s (0.48 ms)` | `1M-block Panorama = 173–174 FPS`, zero GL errors!
 - **Decision:** **KEEP** (Massive `-3.67` to `-4.99` MAE drop on grassy meadows with zero throughput regression). Next: **Iteration 71 — Shaped Multi-Species 3D Trees + 2D Crossed-Quad Impostors** targeting `MountainSnow Tree=16.4–22.8%`!
 
+---
+
+## Iteration 71 — Shaped Multi-Species 3D Trees (`LOD 0–1`) + 2D Crossed-Quad Tree Impostors (`LOD >= 2`)
+- **Hypothesis:** Replacing the heightfield-pillar tree hack with a dedicated Phase 3e tree emitter inside `lod_heightfield_fused.comp` — emitting real 3D multi-species trees (visible white `birch_log` / `oak_log` trunks + multi-tier rounded/conical canopies in 9–14 merged quads) at `LOD 0–1`, smooth MC multi-noise forest density (`hm > -0.14`), and 2-quad crossed-X tree impostors (`flags = 2u`) at `LOD >= 2` — will slash `MountainSnow` `Tree` loss and `FLIP` while preserving `>= 1.25M / 3M / 5M+ ch/s` and `174 FPS`.
+- **Measured Result (`-PsemanticBench=true` + Full-Horizon Speed Guardrail):**
+  - `MountainSnow` (`close`, `LOD 0`): `FLIP 0.0810 -> 0.0752`, **`PixelMAE 24.6 -> 22.90 / 255` (-1.70 MAE!)**, `Tree 17.0% -> 16.2%`
+  - `MountainSnow` (`close`, `LOD 1`): **`FLIP = 0.0716`, `PixelMAE = 21.80 / 255`, `Tree = 15.4%`**
+  - `MountainSnow` (`dist`, `LOD 1`): **`FLIP = 0.0738`, `PixelMAE = 22.51 / 255`, `Tree = 14.0%`**
+  - `ForestVillage` (`dist`, `LOD 0 / 1`): `PixelMAE 31.96 -> 31.52 / 255` (`LOD 0`), `32.00 -> 31.33 / 255` (`LOD 1`)
+  - `CoastBay` (`close`, `LOD 0`): `FLIP 0.0527 -> 0.0519`, `PixelMAE 14.47 -> 14.27 / 255`
+  - **Speed Guardrails:** **`LOD 0 = 1,260,504 ch/s (0.61 ms)`** | **`LOD 1 = 5,093,378 ch/s (0.60 ms)`** | **`LOD 2 = 17,094,017 ch/s (0.48 ms)`** | **`1M-block Panorama = 174 FPS`**, zero GL errors!
+- **Visual Inspection Flaws Identified for Next Pass:** (1) Trees sit on a slightly regular 5-block grid (needs `±1` hash jitter), (2) upper-brick trees (`ly >= 25`) are clipped at the 32-block brick top, (3) `ForestVillage` patch (`X∈[240..288]`) sits just east of the village houses (`Struct = 0%`).
+- **Decision:** **KEEP** (Crisp white birch trunks, multi-tier canopies, and 2D crossed-quad impostors verified visually at `1.26M / 5.09M / 17.09M ch/s` & `174 FPS`!). Next: **Iteration 72 — Multi-Block Baked Village Structures + Tree Jitter & Upper-Brick Canopy Fix**!
+
 
 
 
