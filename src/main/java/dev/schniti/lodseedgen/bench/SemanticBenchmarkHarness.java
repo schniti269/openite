@@ -144,8 +144,9 @@ public final class SemanticBenchmarkHarness {
             String[] blockNameMap = new String[w * h];
             Arrays.fill(zBuf, Float.POSITIVE_INFINITY);
 
+            int[] patchBounds = new int[] {w, -1, h, -1}; // [minSX, maxSX, minSY, maxSY]
             Matrix4f vp = buildViewProj(camX, camY, camZ, yawDeg, pitchDeg, fovDeg, (float) w / (float) h);
-            projectRealChunksToScreen(level, patch, vp, w, h, semMap, zBuf, geoErrMap, heightErrMap, blockNameMap);
+            projectRealChunksToScreen(level, patch, vp, w, h, semMap, zBuf, geoErrMap, heightErrMap, blockNameMap, patchBounds);
 
             // 2. Compute luminance arrays for 3x3 Sobel edge-feature detection (FLIP-inspired feature channel!)
             float[] realLum = new float[w * h];
@@ -159,9 +160,11 @@ public final class SemanticBenchmarkHarness {
                 }
             }
 
-            // Sample sky reference from LOD image left edge to also include any LOD overflow pixels outside real mask
-            int skyRgb = lodImg.getRGB(Math.min(20, w - 1), (int) (h * 0.45));
-            int skyR = (skyRgb >> 16) & 255, skyG = (skyRgb >> 8) & 255, skyB = skyRgb & 255;
+            // Exact tight screen-space bounding box of the isolated 6-chunk patch (eliminates skyband & background hills!)
+            int boxMinX = Math.max(0, patchBounds[0] - 10);
+            int boxMaxX = Math.min(w - 1, patchBounds[1] + 10);
+            int boxMinY = Math.max(0, patchBounds[2] - 18);
+            int boxMaxY = Math.min(h - 1, patchBounds[3] + 10);
 
             BufferedImage negImg = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
             BufferedImage heatImg = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
@@ -181,12 +184,16 @@ public final class SemanticBenchmarkHarness {
             double sunlitMaeSum = 0.0, sunlitBiasSum = 0.0;
 
             for (int y = 0; y < h; y++) {
+                // Sample sky reference on the EXACT same scanline y so vertical sky gradient NEVER falsely triggers lodDrawn!
+                int skyRgb = lodImg.getRGB(Math.min(16, w - 1), y);
+                int skyR = (skyRgb >> 16) & 255, skyG = (skyRgb >> 8) & 255, skyB = skyRgb & 255;
                 for (int x = 0; x < w; x++) {
                     int idx = y * w + x;
                     int cls = semMap[idx];
                     int lRgb = lodImg.getRGB(x, y);
                     int lR = (lRgb >> 16) & 255, lG = (lRgb >> 8) & 255, lB = lRgb & 255;
-                    boolean lodDrawn = (x >= w / 5 && x < w * 4 / 5 && y >= h / 6 && y < h * 5 / 6)
+                    boolean inTightPatchBox = (x >= boxMinX && x <= boxMaxX && y >= boxMinY && y <= boxMaxY);
+                    boolean lodDrawn = inTightPatchBox
                             && (Math.abs(lR - skyR) + Math.abs(lG - skyG) + Math.abs(lB - skyB) > 28);
 
                     if (cls == CLS_SKY && !lodDrawn) {
@@ -420,7 +427,7 @@ public final class SemanticBenchmarkHarness {
 
     private static void projectRealChunksToScreen(
             ServerLevel level, PatchSpec patch, Matrix4f vp, int w, int h,
-            int[] semMap, float[] zBuf, boolean[] geoErrMap, float[] heightErrMap, String[] blockNameMap
+            int[] semMap, float[] zBuf, boolean[] geoErrMap, float[] heightErrMap, String[] blockNameMap, int[] patchBounds
     ) {
         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
         Vector4f clip = new Vector4f();
@@ -457,6 +464,10 @@ public final class SemanticBenchmarkHarness {
                             int rad = Math.max(1, Math.min(10, (int) Math.ceil((h * 0.65f) / clip.w)));
                             int x0 = Math.max(0, sx - rad), x1 = Math.min(w - 1, sx + rad);
                             int y0 = Math.max(0, sy - rad), y1 = Math.min(h - 1, sy + rad);
+                            if (x0 < patchBounds[0]) patchBounds[0] = x0;
+                            if (x1 > patchBounds[1]) patchBounds[1] = x1;
+                            if (y0 < patchBounds[2]) patchBounds[2] = y0;
+                            if (y1 > patchBounds[3]) patchBounds[3] = y1;
                             for (int py = y0; py <= y1; py++) {
                                 int row = py * w;
                                 for (int px = x0; px <= x1; px++) {

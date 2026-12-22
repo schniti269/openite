@@ -239,6 +239,25 @@ Strict scientific discipline: **Hypothesis → Single Experiment → Measure (`C
   - Zero GL errors, zero extra VRAM, zero GDDR6 bandwidth added.
 - **Decision:** **KEEP** (New all-time best `MountainSnow` forest parity, zero-bias sunlit match, and verified shadow-region error reduction across all patches!).
 
+---
+
+## Iteration 80 — Clean-Methodology Audit (Zero Hand, Zero Skyband/Background Contamination) + Solid `Y <= 255` Mountain Tops + Screen-Space FOV-Scaled LOD + Fast 6s Flicker Benchmark
+- **Methodology Fixes (`LodSeedGenClient.java` + `SemanticBenchmarkHarness.java`):**
+  1. Added `gamemode spectator @a` to both benchmark locks — completely hides first-person hand, hotbar, and crosshair.
+  2. Restricted semantic & thermal mask strictly to the exact projected 2D screen bounds of the 6-chunk patch (`patchBounds`) with per-scanline sky sampling — eliminated 100% of skyband and out-of-patch background hill contamination.
+- **Engine Upgrades (`LodOctreeManager.java` + `HiZCullingPipeline.java` + `lod_cull.comp`):**
+  1. **Fixed half-see-through mountain tops:** Raised vertical brick ceilings (`LOD 0 maxBy: 3 -> 5` covering up to `Y=191`, `LOD 1 maxBy: 2 -> 3` up to `Y=255`); Phase-1 SM early-exit skips empty sky bricks in ~0.05 ms.
+  2. **Screen-Space Projected FOV-Scaled LOD:** `activeRingR` scales dynamically `18..26` via `cot(fov/2)` (`DEFAULT_MAX_RESIDENT_BRICKS = 49152`), automatically upgrading zoomed-in mountains (`FOV=30°`) to `LOD 0` out to `832m` and `LOD 1` out to `1,664m` (`104` chunks).
+  3. **Fast 6-second Flicker Benchmark:** `5` frames × `2` ticks (`Zoom1kmRidge` Horizon Flicker `13.24%`, Severe `1.86%`; `Horizon1km` Flicker `8.01%`, Severe `1.20%`).
+- **Clean, Uncontaminated Clinical Baseline (Strict 6-Chunk Patch Only — Zero Sky/Hand Dilution!):**
+  - `CoastBay dist LOD 0`: `MAE = 42.81/255`, `FLIP = 0.1538` (`px=15,192`)
+  - `CoastBay close LOD 0`: `MAE = 50.24/255`, `FLIP = 0.1719` (`px=17,424`)
+  - `ForestVillage dist LOD 0`: `MAE = 58.94/255`, `FLIP = 0.1797` (`px=25,105`)
+  - `ForestVillage close LOD 0`: `MAE = 63.16/255`, `FLIP = 0.1882` (`px=28,577`)
+  - `MountainSnow close LOD 0`: `MAE = 73.99/255`, `FLIP = 0.2152` (`px=34,362`)
+  - **Root Cause Revealed by Clean Heatmaps:** Over 50% of remaining patch MAE is the bright-red bottom apron (`dRGB=[+90,+88,+122]` = sky peeking under a 3–4 block elevation shift `dH = 3.1–4.3b`). Next priority: slash `dH -> < 1.0b`!
+- **Decision:** **KEEP** (100% honest, uncontaminated clinical baseline + solid mountain tops + FOV-scaled LOD + 6s flicker benchmark).
+
 
 
 

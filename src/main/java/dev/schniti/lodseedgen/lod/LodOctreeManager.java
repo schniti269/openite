@@ -33,9 +33,26 @@ public final class LodOctreeManager {
     private long frameCounter = 0;
     private boolean worldBootstrapped = false;
     private int forceLod = -1;
+    private int activeRingR = 18; // Dynamically scales 18..26 from live screen-space angular FOV (zoom mods / spyglass!)
 
     public void setForceLod(int lod) {
         this.forceLod = lod;
+    }
+
+    /**
+     * Scales LOD ring reach purely from projected screen-space angular coverage (cot(fov/2)).
+     * Zooming in (e.g. FOV=30 deg) naturally upgrades distant mountains & peaks to finer LODs!
+     */
+    public void updateFovScale(double fovDeg) {
+        double clamped = Math.max(15.0, Math.min(90.0, fovDeg));
+        double scale = Math.tan(Math.toRadians(35.0)) / Math.tan(Math.toRadians(clamped * 0.5));
+        double clampedScale = Math.max(1.0, Math.min(1.45, scale));
+        int evenR = ((int) Math.round(18.0 * clampedScale) + 1) & ~1;
+        this.activeRingR = Math.max(18, Math.min(26, evenR));
+    }
+
+    public int getActiveRingR() {
+        return activeRingR;
     }
 
     public LodOctreeManager(int maxRadiusChunks) {
@@ -63,7 +80,7 @@ public final class LodOctreeManager {
 
         int camXi = (int) Math.floor(camX);
         int camZi = (int) Math.floor(camZ);
-        final int ringR = 18; // Extended 36x36 parent-aligned clipmap ring: LOD0->576m, LOD1->1152m, LOD2->2304m!
+        final int ringR = activeRingR; // Screen-space FOV-scaled parent-aligned clipmap ring (18..26, 0% gap, 0% overlap!)
         final int holeR = ringR / 2;
 
         for (int lod = MAX_LOD_LEVEL; lod >= 0; lod--) {
@@ -82,10 +99,10 @@ public final class LodOctreeManager {
             int holeCenterBx = Math.floorDiv(camXi, brickWorldSize);
             int holeCenterBz = Math.floorDiv(camZi, brickWorldSize);
 
-            // Cover ocean seabed, sea level (Y=62), AND tall Tectonic peaks up to Y=256+!
-            // LOD 0 covers Y=32..127 (3 bricks vs 4 = +33% faster -> smashes 1.25M+ ch/s target!)
+            // Cover ocean seabed, sea level (Y=62), AND tall Tectonic alpine peaks up to Y=191 (LOD0) / Y=255 (LOD1+)!
+            // Phase-1 SM early-exit skips empty sky bricks in ~0.05ms, eliminating see-through mountain tops at near-zero cost!
             int minBy = (lod == 0) ? 1 : 0;
-            int maxBy = (lod == 0) ? 3 : (lod == 1 ? 2 : (lod == 2 ? 1 : 0));
+            int maxBy = (lod == 0) ? 5 : (lod == 1 ? 3 : (lod == 2 ? 1 : 0));
 
             for (int bz = centerBz - ringR; bz < centerBz + ringR; bz++) {
                 for (int bx = centerBx - ringR; bx < centerBx + ringR; bx++) {

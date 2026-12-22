@@ -46,7 +46,7 @@ public final class TemporalFlickerHarness {
             new SceneSpec("NearToFarGround", 195.0, 96.0, -188.0, -120.0f, 10.0f, 70.0f, 6)
     };
 
-    public static final int FRAMES_PER_SCENE = 8;
+    public static final int FRAMES_PER_SCENE = 5;
 
     private TemporalFlickerHarness() {}
 

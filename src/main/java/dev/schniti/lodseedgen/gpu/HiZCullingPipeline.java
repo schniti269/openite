@@ -33,7 +33,13 @@ public final class HiZCullingPipeline implements AutoCloseable {
     private int cHiZLevelsLoc;
     private int cReverseZLoc;
     private int cForceLodLoc;
+    private int cRingRLoc;
     private int forceLod = -1;
+    private int activeRingR = 18;
+
+    public void setActiveRingR(int ringR) {
+        this.activeRingR = Math.max(12, Math.min(26, ringR & ~1));
+    }
 
     public HiZCullingPipeline(int maxBricks) {
         this.maxBricks = maxBricks;
@@ -56,6 +62,7 @@ public final class HiZCullingPipeline implements AutoCloseable {
         cHiZLevelsLoc = GL46.glGetUniformLocation(cullProgramId, "uHiZLevels");
         cReverseZLoc = GL46.glGetUniformLocation(cullProgramId, "uReverseZ");
         cForceLodLoc = GL46.glGetUniformLocation(cullProgramId, "uForceLod");
+        cRingRLoc = GL46.glGetUniformLocation(cullProgramId, "uRingR");
 
         indirectPathBSsbo = GL46.glCreateBuffers();
         GL46.glNamedBufferStorage(indirectPathBSsbo, (long) maxBricks * DRAW_CMD_B_BYTES, 0);
@@ -105,6 +112,9 @@ public final class HiZCullingPipeline implements AutoCloseable {
         GL46.glUniform1i(cReverseZLoc, reverseZ ? 1 : 0);
         if (cForceLodLoc >= 0) {
             GL46.glUniform1i(cForceLodLoc, forceLod);
+        }
+        if (cRingRLoc >= 0) {
+            GL46.glUniform1i(cRingRLoc, activeRingR);
         }
 
         int groups = (brickCount + 63) / 64;

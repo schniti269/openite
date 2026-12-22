@@ -48,6 +48,7 @@ uniform float uDitherWidth;
 uniform int uHiZLevels;
 uniform int uReverseZ;
 uniform int uForceLod;
+uniform int uRingR;
 
 bool aabbInFrustum(vec3 bmin, vec3 bmax) {
     for (int i = 0; i < 6; i++) {
@@ -141,8 +142,8 @@ void main() {
         int bz = int(floor(float(b.originAndLod.z) / float(bWorld) + 0.001));
         int camXi = int(floor(uCameraPos.x));
         int camZi = int(floor(uCameraPos.z));
-        int ringR = 18;
-        int holeR = 9;
+        int ringR = (uRingR > 0) ? uRingR : 18;
+        int holeR = ringR >> 1;
         int cBx = int(floor(float(camXi) / float(bWorld * 2))) * 2;
         int cBz = int(floor(float(camZi) / float(bWorld * 2))) * 2;
         bool inOuter = (bx >= cBx - ringR && bx < cBx + ringR && bz >= cBz - ringR && bz < cBz + ringR);

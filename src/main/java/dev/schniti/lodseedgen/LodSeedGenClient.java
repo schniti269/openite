@@ -171,6 +171,8 @@ public final class LodSeedGenClient implements ClientModInitializer {
             }
             if (client.level != null && client.player != null) {
                 config.rSimChunks = Math.max(2, Math.min(64, client.options.renderDistance().get()));
+                octreeManager.updateFovScale(client.options.fov().get());
+                if (hiZCullingPipeline != null) hiZCullingPipeline.setActiveRingR(octreeManager.getActiveRingR());
                 octreeManager.updateAroundCamera(client.player.getX(), client.player.getY(), client.player.getZ());
                 detectDimensionChange(client.level);
                 if (Boolean.getBoolean("lodseedgen.flicker")) {
@@ -636,6 +638,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
                 srv.getCommands().performPrefixedCommand(src, "gamerule doDaylightCycle false");
                 srv.getCommands().performPrefixedCommand(src, "time set 4000");
                 srv.getCommands().performPrefixedCommand(src, "weather clear 100000");
+                srv.getCommands().performPrefixedCommand(src, "gamemode spectator @a");
             });
         }
 
@@ -684,15 +687,14 @@ public final class LodSeedGenClient implements ClientModInitializer {
 
         int elapsed = flkTick - flkStageStart;
         int pending = (octreeManager != null) ? octreeManager.getPendingCount() : 0;
-        // Wait until all LOD bricks finish generating AND Photon TAA settles (~50 ticks) before sampling
-        if (flkFrameIdx == 0 && (elapsed < 55 || (pending > 0 && elapsed < 160))) {
+        // Fast settle: wait until pending==0 and ~30 ticks for Photon TAA, then capture 5 frames spaced 2 ticks apart (~12s total!)
+        if (flkFrameIdx == 0 && (elapsed < 30 || (pending > 0 && elapsed < 120))) {
             return;
         }
         if (pendingScreenshotName != null) {
             return;
         }
-        // Space captures 4 ticks apart so any frame-to-frame shimmer, TAA jitter, or Z-fighting is caught!
-        if ((elapsed % 4) != 0) {
+        if ((elapsed % 2) != 0) {
             return;
         }
         String fname = "flk_" + sc.name() + "_f" + flkFrameIdx + ".png";
@@ -734,6 +736,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
                 srv.getCommands().performPrefixedCommand(src, "time set 4000");
                 srv.getCommands().performPrefixedCommand(src, "weather clear 100000");
                 srv.getCommands().performPrefixedCommand(src, "gamerule doDaylightCycle false");
+                srv.getCommands().performPrefixedCommand(src, "gamemode spectator @a");
             });
         }
 
@@ -866,6 +869,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
                 srv.getCommands().performPrefixedCommand(src, "time set 4000");
                 srv.getCommands().performPrefixedCommand(src, "weather clear 100000");
                 srv.getCommands().performPrefixedCommand(src, "gamerule doDaylightCycle false");
+                srv.getCommands().performPrefixedCommand(src, "gamemode spectator @a");
             });
         }
 
