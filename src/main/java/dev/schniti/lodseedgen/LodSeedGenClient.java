@@ -103,6 +103,8 @@ public final class LodSeedGenClient implements ClientModInitializer {
     private static boolean nonOpenGlWarned = false;
     private static long activeWorldSeed = 0L;
     private static String activeDimensionId = "minecraft:overworld";
+    private static int lastStructScanCx = Integer.MIN_VALUE;
+    private static int lastStructScanCz = Integer.MIN_VALUE;
 
     @Override
     public void onInitializeClient() {
@@ -180,6 +182,22 @@ public final class LodSeedGenClient implements ClientModInitializer {
                 if (hiZCullingPipeline != null) hiZCullingPipeline.setActiveRingR(octreeManager.getActiveRingR());
                 octreeManager.updateAroundCamera(client.player.getX(), client.player.getY(), client.player.getZ());
                 detectDimensionChange(client.level);
+                // Dynamically re-scan nearby vanilla & modded structures as the player explores (> 48 chunks from last scan)!
+                if (gpuStructureExtractor != null && client.getSingleplayerServer() != null) {
+                    int pcx = ((int) Math.floor(client.player.getX())) >> 4;
+                    int pcz = ((int) Math.floor(client.player.getZ())) >> 4;
+                    if (lastStructScanCx == Integer.MIN_VALUE
+                            || Math.abs(pcx - lastStructScanCx) >= 48
+                            || Math.abs(pcz - lastStructScanCz) >= 48) {
+                        lastStructScanCx = pcx;
+                        lastStructScanCz = pcz;
+                        var srv = client.getSingleplayerServer();
+                        var sl = srv.getLevel(client.level.dimension());
+                        if (sl != null) {
+                            gpuStructureExtractor.scanAndUpload(sl, pcx, pcz, 128);
+                        }
+                    }
+                }
                 if (Boolean.getBoolean("lodseedgen.flicker")) {
                     tickTemporalFlickerBenchmark(client);
                 } else if (Boolean.getBoolean("lodseedgen.semantic")) {

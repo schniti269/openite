@@ -164,11 +164,10 @@ public final class DefaultBlockColorBakery implements BlockColorBakery, AutoClos
                 putSprite(uvs, atlas, 29, "block/birch_log");
             }
 
-            // Pin special shader-pass blocks to their canonical IDs (water pass, grass-side dirt, snow, lava)
+            // Pin special shader-pass blocks to their canonical IDs (water pass, grass-side dirt, full snow block, lava)
             blockToMatId.put(Blocks.WATER, 4);
             blockToMatId.put(Blocks.LAVA, 7);
             blockToMatId.put(Blocks.GRASS_BLOCK, 2);
-            blockToMatId.put(Blocks.SNOW, 3);
             blockToMatId.put(Blocks.SNOW_BLOCK, 3);
 
             // Dynamically register EVERY SINGLE vanilla & modded Block in BuiltInRegistries.BLOCK!

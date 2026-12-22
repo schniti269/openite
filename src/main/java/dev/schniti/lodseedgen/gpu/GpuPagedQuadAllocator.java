@@ -40,7 +40,7 @@ public final class GpuPagedQuadAllocator implements PagedQuadAllocator, AutoClos
         }
         long quadBytes = (long) totalPages * PAGE_SIZE_BYTES;
         quadPoolSsboId = GL46.glCreateBuffers();
-        GL46.glNamedBufferStorage(quadPoolSsboId, quadBytes, 0);
+        GL46.glNamedBufferStorage(quadPoolSsboId, quadBytes, GL46.GL_DYNAMIC_STORAGE_BIT);
 
         long pageTableBytes = (long) totalPages * Integer.BYTES;
         pageTableSsboId = GL46.glCreateBuffers();

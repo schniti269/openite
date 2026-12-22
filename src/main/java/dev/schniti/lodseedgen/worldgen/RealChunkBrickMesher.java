@@ -186,6 +186,12 @@ public final class RealChunkBrickMesher implements AutoCloseable {
                         mpos.set(wx, wy, wz);
                         BlockState st = ch.getBlockState(mpos);
                         if (st.isAir()) continue;
+                        // Skip thin snow carpets (1-3 layers) so snow on tree canopies never balloons into full 1x1x1 cubes!
+                        if (st.is(net.minecraft.world.level.block.Blocks.SNOW)
+                                && st.hasProperty(net.minecraft.world.level.block.SnowLayerBlock.LAYERS)
+                                && st.getValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS) <= 3) {
+                            continue;
+                        }
                         int mat = LodSeedGenClient.getRealBlockMaterialId(st);
                         if (mat == 0) continue;
                         int idx = zOff | lx;

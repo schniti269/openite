@@ -172,9 +172,9 @@ public final class IrisDhPipelineBridge {
         if (isClinicalClipActive()) {
             return 4.0f;
         }
-        var cfg = LodSeedGenClient.getConfig();
-        int rSim = (cfg != null) ? cfg.rSimChunks : 12;
-        return Math.max(16.0f, rSim * 4.0f);
+        // Keep near plane tight (12m) so LOD terrain/water stays 100% drawn over unloaded/generating chunks
+        // even when flying at high speed; depthtex0 sky-masking yields pixel-for-pixel once real chunks mesh!
+        return 12.0f;
     }
 
     public static float getFarPlane() {
@@ -818,7 +818,7 @@ public final class IrisDhPipelineBridge {
                 layout(std430, binding = 4) readonly buffer LodMatUvTable { vec4 lodMatUvs[]; };
                 layout(std430, binding = 6) readonly buffer LodBiomePaletteBuf {
                     uvec4 lodBiomeHeader;
-                    uvec4 lodBiomeEntries[256];
+                    uvec4 lodBiomeEntries[512];
                 };
                 vec3 unpackBiomeRgb(uint rgb) {
                     return vec3(float((rgb >> 16u) & 255u), float((rgb >> 8u) & 255u), float(rgb & 255u)) * (1.0 / 255.0);
@@ -957,10 +957,10 @@ public final class IrisDhPipelineBridge {
                                 discard;
                             }
                             vec3 biomeGrass = (lodBiomeHeader.x != 0u)
-                                    ? unpackBiomeRgb(lodBiomeEntries[min(vLodBiomeId, 255u)].x)
+                                    ? unpackBiomeRgb(lodBiomeEntries[min(vLodBiomeId, 255u) * 2u].x)
                                     : LOD_BIOME_GRASS[min(vLodBiomeId, 8u)];
                             vec3 biomeFoliage = (lodBiomeHeader.x != 0u)
-                                    ? unpackBiomeRgb(lodBiomeEntries[min(vLodBiomeId, 255u)].y)
+                                    ? unpackBiomeRgb(lodBiomeEntries[min(vLodBiomeId, 255u) * 2u].y)
                                     : (biomeGrass * 0.84);
                             if (vLodMatId == 25u) {
                                 adjusted_color = clamp(texRgb * biomeGrass * 0.94, 0.0, 1.0);
