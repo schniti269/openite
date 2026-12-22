@@ -16,3 +16,15 @@ Strict scientific discipline: **Hypothesis → Single Experiment → Measure (`C
   - Distance Telephoto (`~220m, FOV=30°`): `LOD 0 = 16.50 / 255 (17.24 dB)` | `LOD 1 = 17.39 / 255 (16.90 dB)` | `LOD 2 = 16.49 / 255 (17.04 dB)`
 - **AST Discovery:** `router.finalDensity()` = `Ap2(ADD, Ap2(MIN, Mapped(SQUEEZE, MulOrAdd(MUL 0.64, sloped_cheese_with_slides)), caves), noodles)`.
 - **Decision:** **KEEP** (Clean locked baseline established; zero uncontrolled lighting/weather drift).
+
+---
+
+## Iteration 59 — Extract Only `Mapped(SQUEEZE, ...)` Subtree from `router.finalDensity()`
+- **Hypothesis:** Extracting only the `Mapped(SQUEEZE, MulOrAdd(MUL 0.64, ...))` child from `router.finalDensity()` gives cave-free `sloped_cheese` and reduces 3-biome `ChunkLoss` from `3.95 blk` to `< 1.0 blk`.
+- **Measured Result:**
+  - `PatchA_Coast`: `MAE 4.11 -> 5.45 blk`, `SurfaceMat 49.5% -> 39.8%` (**REGRESSED**)
+  - `PatchB_Forest`: `MAE 4.76 -> 7.01 blk`, `SurfaceMat 100.0% -> 94.5%` (**REGRESSED**)
+  - Clinical Dist MAE: `LOD 0: 16.50 -> 18.16`, `LOD 1: 17.39 -> 23.09`, `LOD 2: 16.49 -> 20.75` (**REGRESSED**)
+- **Root Cause:** Tectonic 3.0.28 adds a positive terrain-lift term in the outer `Ap2(ADD, Ap2(MIN, SQUEEZE(...), caves), tectonic_lift)` — extracting only the `SQUEEZE` subtree dropped Tectonic's outer `ADD` lift (~7 blocks too low).
+- **Decision:** **REVERTED** (`git checkout -- src/`). Next hypothesis (Iter 60): keep the full outer `Ap2(ADD, ...)` of `router.finalDensity()` and prune ONLY the cave argument of `Ap2(MIN, SQUEEZE(...), caves)`.
+
