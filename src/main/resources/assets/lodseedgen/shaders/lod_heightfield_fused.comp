@@ -246,7 +246,8 @@ void main() {
         uint biomeId = 1u;
         float finalY = sy;
 
-        if (sy > 106.0 || (sy > 88.0 && tp < -0.25)) {
+        float snowNoise = 6.0 * sin(worldXZ.x * 0.025 + worldXZ.y * 0.017) + 4.0 * cos(worldXZ.y * 0.031 - worldXZ.x * 0.013);
+        if (sy > 106.0 + snowNoise || (sy > 88.0 + snowNoise && tp < -0.25)) {
             matId = 3u; biomeId = 4u;
         } else if (sy < seaLevel - 16.0) {
             matId = (sy < 32.0) ? 1u : 11u; biomeId = 5u;
@@ -321,8 +322,9 @@ void main() {
         uint curVox = sTopVoxel[lx][z];
         uint matId = curVox & 0xFFFFu;
         uint biomeId = (curVox >> 24u) & 0xFFu;
-        // Steep rocky mountain cliffs (> 1.85 slope above Y=74) expose bare stone like MC's SteepCondition!
-        if (slope > 1.85 && hC > 74.0 && (matId == 2u || matId == 20u)) {
+        // Steep rocky mountain cliffs expose bare stone like MC's SteepCondition (including windswept snowy alpine ridges!)
+        if ((slope > 1.85 && hC > 74.0 && (matId == 2u || matId == 20u))
+                || (slope > 1.45 && hC > 102.0 && matId == 3u)) {
             matId = 1u;
         }
         sTopVoxel[lx][z] = packVoxel(matId, skyL << 4u, biomeId);
@@ -427,10 +429,10 @@ void main() {
                 if (cxBase < 2u) continue;
                 vec2 cellWorldXZ = vec2(uBrickOrigin.xz) + vec2(float(cxBase), float(z)) * float(uVoxelStep);
                 vec2 cellId = floor(cellWorldXZ / (float(tStep) * float(uVoxelStep)));
-                // Organic +-1 voxel jitter on LOD 0 so forests look 100% natural instead of grid-aligned!
+                // Organic +-1 voxel jitter across LOD 0, LOD 1, AND LOD 2 so forests NEVER form straight grid lanes!
                 uint cx = cxBase;
                 uint cz = z;
-                if (uVoxelStep == 1) {
+                if (uVoxelStep <= 4) {
                     int jx = int(floor(hash21(cellId + 13.7, uWorldSeed + 123) * 3.0)) - 1;
                     int jz = int(floor(hash21(cellId + 41.3, uWorldSeed + 456) * 3.0)) - 1;
                     cx = uint(clamp(int(cxBase) + jx, 2, 29));

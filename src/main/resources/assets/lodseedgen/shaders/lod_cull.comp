@@ -141,8 +141,8 @@ void main() {
         int bz = int(floor(float(b.originAndLod.z) / float(bWorld) + 0.001));
         int camXi = int(floor(uCameraPos.x));
         int camZi = int(floor(uCameraPos.z));
-        int ringR = 12;
-        int holeR = 6;
+        int ringR = 18;
+        int holeR = 9;
         int cBx = int(floor(float(camXi) / float(bWorld * 2))) * 2;
         int cBz = int(floor(float(camZi) / float(bWorld * 2))) * 2;
         bool inOuter = (bx >= cBx - ringR && bx < cBx + ringR && bz >= cBz - ringR && bz < cBz + ringR);

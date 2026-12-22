@@ -63,7 +63,7 @@ public final class LodOctreeManager {
 
         int camXi = (int) Math.floor(camX);
         int camZi = (int) Math.floor(camZ);
-        final int ringR = 12; // Exact 24x24 parent-aligned clipmap ring per LOD (0% gap, 0% overlap!)
+        final int ringR = 18; // Extended 36x36 parent-aligned clipmap ring: LOD0->576m, LOD1->1152m, LOD2->2304m!
         final int holeR = ringR / 2;
 
         for (int lod = MAX_LOD_LEVEL; lod >= 0; lod--) {
