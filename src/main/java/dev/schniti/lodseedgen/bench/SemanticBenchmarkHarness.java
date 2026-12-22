@@ -136,14 +136,16 @@ public final class SemanticBenchmarkHarness {
             int w = realImg.getWidth();
             int h = realImg.getHeight();
 
-            // 1. Build exact screen-space semantic class + height-error z-buffer from REAL LevelChunks!
+            // 1. Build exact screen-space semantic class + block-ID + depth + height-error z-buffer from REAL LevelChunks!
             int[] semMap = new int[w * h];
             float[] zBuf = new float[w * h];
             boolean[] geoErrMap = new boolean[w * h];
+            float[] heightErrMap = new float[w * h];
+            String[] blockNameMap = new String[w * h];
             Arrays.fill(zBuf, Float.POSITIVE_INFINITY);
 
             Matrix4f vp = buildViewProj(camX, camY, camZ, yawDeg, pitchDeg, fovDeg, (float) w / (float) h);
-            projectRealChunksToScreen(level, patch, vp, w, h, semMap, zBuf, geoErrMap);
+            projectRealChunksToScreen(level, patch, vp, w, h, semMap, zBuf, geoErrMap, heightErrMap, blockNameMap);
 
             // 2. Compute luminance arrays for 3x3 Sobel edge-feature detection (FLIP-inspired feature channel!)
             float[] realLum = new float[w * h];
@@ -162,10 +164,17 @@ public final class SemanticBenchmarkHarness {
             int skyR = (skyRgb >> 16) & 255, skyG = (skyRgb >> 8) & 255, skyB = skyRgb & 255;
 
             BufferedImage negImg = new BufferedImage(w, h, BufferedImage.TYPE_INT_ARGB);
+            BufferedImage heatImg = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
             long totalPatchPx = 0;
             double sumMae = 0.0;
             double sumFlip = 0.0;
             long[] classErrCount = new long[7];
+
+            // Per-Block-ID error attribution & Depth-binned statistics (0-64m, 64-128m, 128-256m, 256-512m, 512m+)
+            java.util.Map<String, double[]> blockStats = new java.util.HashMap<>(); // [px, sumMae, sumHeightErr, severePx]
+            long[] depthPx = new long[5];
+            double[] depthMaeSum = new double[5];
+            double[] depthHeightErrSum = new double[5];
 
             for (int y = 0; y < h; y++) {
                 for (int x = 0; x < w; x++) {
@@ -178,6 +187,7 @@ public final class SemanticBenchmarkHarness {
 
                     if (cls == CLS_SKY && !lodDrawn) {
                         negImg.setRGB(x, y, 0xFF0E1016); // Dark void background outside target patch
+                        heatImg.setRGB(x, y, 0xFF0A0C12);
                         continue;
                     }
                     totalPatchPx++;
@@ -191,6 +201,26 @@ public final class SemanticBenchmarkHarness {
                     float colorErr = (float) Math.sqrt(0.30f * dr * dr + 0.59f * dg * dg + 0.11f * db * db);
                     double maePx = (Math.abs(rR - lR) + Math.abs(rG - lG) + Math.abs(rB - lB)) / 3.0;
                     sumMae += maePx;
+
+                    // Continuous inaccuracy heatmap pixel (|Real - LOD| * 4 thermal scale)
+                    heatImg.setRGB(x, y, mapThermalColor(maePx));
+
+                    // Accumulate per-block-ID and depth-bin statistics for real projected blocks
+                    float depth = zBuf[idx];
+                    if (depth < Float.POSITIVE_INFINITY) {
+                        int dBin = (depth < 64f) ? 0 : (depth < 128f ? 1 : (depth < 256f ? 2 : (depth < 512f ? 3 : 4)));
+                        depthPx[dBin]++;
+                        depthMaeSum[dBin] += maePx;
+                        depthHeightErrSum[dBin] += heightErrMap[idx];
+                        String bName = blockNameMap[idx];
+                        if (bName != null) {
+                            double[] st = blockStats.computeIfAbsent(bName, k -> new double[4]);
+                            st[0] += 1.0;
+                            st[1] += maePx;
+                            st[2] += heightErrMap[idx];
+                            if (maePx > 20.0) st[3] += 1.0;
+                        }
+                    }
 
                     // Sobel 3x3 edge-feature difference (catches missing grass blades, tree leaves, roofs!)
                     float edgeDiff = 0.0f;
@@ -235,37 +265,64 @@ public final class SemanticBenchmarkHarness {
 
             String tag = patch.name + "_" + mode + "_lod" + lodLevel;
             ImageIO.write(negImg, "png", outDir.resolve("neg_" + tag + ".png").toFile());
+            ImageIO.write(heatImg, "png", outDir.resolve("heat_" + tag + ".png").toFile());
 
-            // 3. Compose 3-Panel Diagnostic Strip: [ Real Ground Truth | LOD L Render | Semantic Negative Image ]
-            int pw = Math.min(w, 640);
+            // 3. Compose 4-Panel Diagnostic Strip: [ Real | LOD L | Inaccuracy Heatmap (|R-L|x4) | Semantic Negative ]
+            int pw = Math.min(w, 480);
             int ph = (int) Math.round((double) h * pw / w);
             int barH = 34;
-            BufferedImage strip = new BufferedImage(pw * 3, ph + barH, BufferedImage.TYPE_INT_RGB);
+            BufferedImage strip = new BufferedImage(pw * 4, ph + barH, BufferedImage.TYPE_INT_RGB);
             Graphics2D g = strip.createGraphics();
             g.setColor(new Color(14, 16, 22));
-            g.fillRect(0, 0, pw * 3, ph + barH);
+            g.fillRect(0, 0, pw * 4, ph + barH);
             g.drawImage(realImg, 0, barH, pw, ph, null);
             g.drawImage(lodImg, pw, barH, pw, ph, null);
-            g.drawImage(negImg, pw * 2, barH, pw, ph, null);
-            g.setFont(new Font("SansSerif", Font.BOLD, 14));
+            g.drawImage(heatImg, pw * 2, barH, pw, ph, null);
+            g.drawImage(negImg, pw * 3, barH, pw, ph, null);
+            g.setFont(new Font("SansSerif", Font.BOLD, 13));
             g.setColor(Color.WHITE);
-            g.drawString("REAL GROUND TRUTH (" + patch.name + " " + mode + ")", 10, 22);
-            g.drawString("LOD " + lodLevel + " RENDER", pw + 10, 22);
+            g.drawString("REAL (" + patch.name + " " + mode + ")", 8, 22);
+            g.drawString("LOD " + lodLevel + " RENDER", pw + 8, 22);
             double denom = Math.max(1.0, (double) totalPatchPx);
             double flipMean = sumFlip / denom;
             double maeMean = sumMae / denom;
-            String legend = String.format("NEGATIVE | FLIP=%.3f MAE=%.1f | R:Geo %.0f%% G:Tree %.0f%% Y:Clut %.0f%% M:Str %.0f%% C:Wat %.0f%% O:Shd %.0f%%",
-                    flipMean, maeMean,
+            g.drawString(String.format("INACCURACY HEATMAP | MAE=%.1f/255 FLIP=%.3f", maeMean, flipMean), pw * 2 + 8, 22);
+            String legend = String.format("SEMANTIC | R:Geo %.0f%% G:Tree %.0f%% Y:Clut %.0f%% M:Str %.0f%% C:Wat %.0f%% O:Shd %.0f%%",
                     100.0 * classErrCount[CLS_GEO] / denom,
                     100.0 * classErrCount[CLS_TREE] / denom,
                     100.0 * classErrCount[CLS_CLUTTER] / denom,
                     100.0 * classErrCount[CLS_STRUCT] / denom,
                     100.0 * classErrCount[CLS_WATER] / denom,
                     100.0 * classErrCount[CLS_SHADE] / denom);
-            g.setFont(new Font("SansSerif", Font.BOLD, 11));
-            g.drawString(legend, pw * 2 + 6, 21);
+            g.setFont(new Font("SansSerif", Font.BOLD, 10));
+            g.drawString(legend, pw * 3 + 6, 21);
             g.dispose();
             ImageIO.write(strip, "png", outDir.resolve("strip_" + tag + ".png").toFile());
+
+            // Log Top-6 Worst Offending Block IDs + Depth-Binned Error Breakdown!
+            final double totalMaeForShare = sumMae;
+            StringBuilder topBlocks = new StringBuilder();
+            blockStats.entrySet().stream()
+                    .sorted((a, b) -> Double.compare(b.getValue()[1], a.getValue()[1]))
+                    .limit(6)
+                    .forEach(e -> {
+                        double[] st = e.getValue();
+                        double sharePct = (totalMaeForShare > 0.0) ? (100.0 * st[1] / totalMaeForShare) : 0.0;
+                        topBlocks.append(String.format("%s(share=%.1f%%, mae=%.1f, dH=%.1fb, px=%.0f) ",
+                                e.getKey(), sharePct, st[1] / Math.max(1.0, st[0]), st[2] / Math.max(1.0, st[0]), st[0]));
+                    });
+            String[] depthLabels = {"0-64m", "64-128m", "128-256m", "256-512m", "512m+"};
+            StringBuilder depthStr = new StringBuilder();
+            for (int b = 0; b < 5; b++) {
+                if (depthPx[b] > 0) {
+                    depthStr.append(String.format("%s[mae=%.1f, dH=%.1fb, px=%d] ",
+                            depthLabels[b], depthMaeSum[b] / depthPx[b], depthHeightErrSum[b] / depthPx[b], depthPx[b]));
+                }
+            }
+            if (lodLevel == 0 || lodLevel == 1) {
+                LodSeedGenClient.LOGGER.info("[InaccuracyTelemetry] {} {} lod={} | TopBlocks: {} | ByDepth: {}",
+                        patch.name, mode, lodLevel, topBlocks.toString().trim(), depthStr.toString().trim());
+            }
 
             LodSeedGenClient.LOGGER.info(
                     "[ClinicalSemantic] patch={} mode={} lod={} | FLIP_EdgeColor={} | PixelMAE={}/255 | LossByClass: Geo={}% Tree={}% Clutter={}% Struct={}% Water={}% Shade={}% (px={})",
@@ -308,9 +365,34 @@ public final class SemanticBenchmarkHarness {
         return proj.mul(view);
     }
 
+    private static int mapThermalColor(double maePx) {
+        double v = Math.min(1.0, (maePx * 4.0) / 255.0);
+        if (v < 0.08) return 0xFF000000;
+        if (v < 0.35) {
+            float t = (float) ((v - 0.08) / 0.27);
+            return (0xFF << 24) | ((int) (t * 20) << 16) | ((int) (90 + t * 165) << 8) | (int) (180 + t * 75);
+        }
+        if (v < 0.70) {
+            float t = (float) ((v - 0.35) / 0.35);
+            return (0xFF << 24) | ((int) (20 + t * 235) << 16) | 255 << 8 | (int) (255 * (1f - t));
+        }
+        float t = (float) ((v - 0.70) / 0.30);
+        return (0xFF << 24) | (255 << 16) | ((int) (255 * (1f - t)) << 8) | (int) (t * 80);
+    }
+
+    private static String shortBlockName(BlockState bs) {
+        String s = bs.getBlock().toString();
+        int colon = s.indexOf(':');
+        int end = s.indexOf('}');
+        if (colon >= 0 && end > colon) {
+            return s.substring(colon + 1, end);
+        }
+        return s;
+    }
+
     private static void projectRealChunksToScreen(
             ServerLevel level, PatchSpec patch, Matrix4f vp, int w, int h,
-            int[] semMap, float[] zBuf, boolean[] geoErrMap
+            int[] semMap, float[] zBuf, boolean[] geoErrMap, float[] heightErrMap, String[] blockNameMap
     ) {
         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos();
         Vector4f clip = new Vector4f();
@@ -324,7 +406,8 @@ public final class SemanticBenchmarkHarness {
                         int floorY = chunk.getHeight(Heightmap.Types.OCEAN_FLOOR, lx, lz);
                         int topY = Math.max(floorY, chunk.getHeight(Heightmap.Types.WORLD_SURFACE, lx, lz));
                         double gpuY = NoiseRouterGlslCompiler.evalGpuMatchedSurfaceY(wx, wz);
-                        boolean geoErr = Math.abs(floorY - gpuY) >= 1.5;
+                        float hErr = (float) Math.abs(floorY - gpuY);
+                        boolean geoErr = hErr >= 1.5f;
 
                         int yStart = Math.max(0, floorY - 3);
                         int yEnd = Math.min(319, topY + 1);
@@ -333,6 +416,7 @@ public final class SemanticBenchmarkHarness {
                             BlockState bs = chunk.getBlockState(pos);
                             int cls = classifyBlock(bs);
                             if (cls == CLS_SKY) continue;
+                            String bName = shortBlockName(bs);
 
                             clip.set(wx + 0.5f, wy + 0.5f, wz + 0.5f, 1.0f).mul(vp);
                             if (clip.w <= 0.1f) continue;
@@ -353,6 +437,8 @@ public final class SemanticBenchmarkHarness {
                                         zBuf[idx] = clip.w;
                                         semMap[idx] = cls;
                                         geoErrMap[idx] = geoErr;
+                                        heightErrMap[idx] = hErr;
+                                        blockNameMap[idx] = bName;
                                     }
                                 }
                             }

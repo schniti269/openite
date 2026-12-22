@@ -947,10 +947,10 @@ public final class IrisDhPipelineBridge {
                             } else if (vLodMatId == 26u || vLodMatId == 27u || vLodMatId == 28u) {
                                 adjusted_color = clamp(texRgb * 0.96, 0.0, 1.0);
                             } else if (isGrassSide) {
-                                vec3 lipCol = clamp(texRgb * biomeGrass * 1.12, 0.0, 1.0);
-                                vec3 dirtCol = clamp(texRgb * 1.04, 0.0, 1.0);
-                                vec3 nearSide = (tileUv.y < 0.22) ? lipCol : dirtCol;
-                                vec3 farSide = mix(dirtCol, lipCol, 0.22);
+                                vec3 lipCol = clamp(texRgb * biomeGrass * 1.08, 0.0, 1.0);
+                                vec3 dirtCol = clamp(texRgb * 0.94, 0.0, 1.0);
+                                vec3 nearSide = (tileUv.y < 0.18) ? lipCol : dirtCol;
+                                vec3 farSide = mix(dirtCol, lipCol, 0.18);
                                 adjusted_color = mix(farSide, nearSide, smoothstep(220.0, 64.0, distM));
                             } else if (vLodMatId == 2u || vLodMatId == 20u) {
                                 float microHash = 0.96 + 0.08 * fract(sin(dot(floor(vLodWorldPos.xz), vec2(12.9898, 78.233))) * 43758.5453);

@@ -222,6 +222,10 @@ void main() {
 #ifdef HAS_COMPILED_NOISE_ROUTER
         if (uDimensionType == 0 && noiseMeta[64].x != 0) {
             evalCompiledColumn(worldXZ, sy, tp, hm);
+            // Taper land-calibrated bias smoothly below seaLevel so coastal bay sand & seabeds match real underwater depth!
+            if (sy < seaLevel + 2.0) {
+                sy -= smoothstep(seaLevel + 2.0, seaLevel - 10.0, sy) * 6.0;
+            }
             sy = clamp(sy, 2.0, 320.0);
         }
 #endif
@@ -342,8 +346,8 @@ void main() {
         uint curVox = sTopVoxel[lx][z];
         uint matId = curVox & 0xFFFFu;
         uint biomeId = (curVox >> 24u) & 0xFFu;
-        // Steep rocky mountain cliffs expose bare stone like MC's SteepCondition (including windswept snowy alpine ridges!)
-        if ((slope > 1.85 && hC > 74.0 && (matId == 2u || matId == 20u))
+        // Steep rocky cliffs expose bare stone like MC's SteepCondition (down to seaLevel+2 so lower outcrops match real stone!)
+        if ((slope > 1.75 && hC > seaLevel + 2.0 && (matId == 2u || matId == 20u))
                 || (slope > 1.45 && hC > 102.0 && matId == 3u)) {
             matId = 1u;
         }
