@@ -28,7 +28,7 @@ public final class UnifiedLodRenderer implements AutoCloseable {
 
     public static final int MAX_QUADS_PER_BRICK = 4096;
     private final boolean meshShadersSupported;
-    private boolean debugHighlight = false;
+    private int debugMode = 0; // 0=OFF, 1=DEPTH HEATMAP, 2=YELLOW MASK
     private boolean lastLoggedReverseZ = false;
     private boolean reverseZLogged = false;
     private int meshProgramId;
@@ -87,11 +87,19 @@ public final class UnifiedLodRenderer implements AutoCloseable {
     }
 
     public void setDebugHighlight(boolean enabled) {
-        this.debugHighlight = enabled;
+        this.debugMode = enabled ? 2 : 0;
     }
 
     public boolean isDebugHighlight() {
-        return debugHighlight;
+        return debugMode != 0;
+    }
+
+    public void setDebugMode(int mode) {
+        this.debugMode = Math.max(0, Math.min(2, mode));
+    }
+
+    public int getDebugMode() {
+        return debugMode;
     }
 
     public int getEmptyVaoId() {
@@ -191,7 +199,7 @@ public final class UnifiedLodRenderer implements AutoCloseable {
         GL46.glUniform3f(GL46.glGetUniformLocation(prog, "uFogColor"), fogR, fogG, fogB);
         GL46.glUniform2f(GL46.glGetUniformLocation(prog, "uViewportSize"), Math.max(1, width), Math.max(1, height));
         GL46.glUniform1i(GL46.glGetUniformLocation(prog, "uTranslucentPass"), 0);
-        GL46.glUniform1i(GL46.glGetUniformLocation(prog, "uDebugHighlight"), debugHighlight ? 1 : 0);
+        GL46.glUniform1i(GL46.glGetUniformLocation(prog, "uDebugHighlight"), debugMode);
         GL46.glUniform1i(GL46.glGetUniformLocation(prog, "uReverseZ"), lastLoggedReverseZ ? 1 : 0);
         GL46.glUniform1i(GL46.glGetUniformLocation(prog, "uMcDepth"), 0);
         GL46.glUniform1i(GL46.glGetUniformLocation(prog, "uHandoffMask"), 1);

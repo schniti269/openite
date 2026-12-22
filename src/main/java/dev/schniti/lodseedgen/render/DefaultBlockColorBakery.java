@@ -62,6 +62,10 @@ public final class DefaultBlockColorBakery implements BlockColorBakery, AutoClos
         p[18] = packMaterial( 92, 134,  58, 255,   0, 2, 0); // birch / plains canopy
         p[19] = packMaterial(184, 112,  76, 255,   0, 0, 0); // terracotta / badlands
         p[20] = packMaterial( 84, 112,  62, 255,   0, 1, 0); // swamp grass
+        p[21] = packMaterial(109,  85,  50, 255,   0, 0, 0); // oak_log (trunks & timber)
+        p[22] = packMaterial(162, 130,  78, 255,   0, 0, 0); // oak_planks (structures)
+        p[23] = packMaterial(127, 127, 127, 255,   0, 0, 0); // cobblestone (structures)
+        p[24] = packMaterial( 58, 108,  46, 255,   0, 2, 0); // underwater kelp/seagrass
         return p;
     }
 
@@ -113,6 +117,10 @@ public final class DefaultBlockColorBakery implements BlockColorBakery, AutoClos
                 putSprite(uvs, atlas, 18, "block/birch_leaves");
                 putSprite(uvs, atlas, 19, "block/terracotta");
                 putSprite(uvs, atlas, 20, "block/grass_block_top");
+                putSprite(uvs, atlas, 21, "block/oak_log");
+                putSprite(uvs, atlas, 22, "block/oak_planks");
+                putSprite(uvs, atlas, 23, "block/cobblestone");
+                putSprite(uvs, atlas, 24, "block/kelp");
                 LodSeedGenClient.LOGGER.info("Baked real Minecraft block atlas UVs (atlas glId={})", blockAtlasGlId);
             }
         } catch (Throwable t) {

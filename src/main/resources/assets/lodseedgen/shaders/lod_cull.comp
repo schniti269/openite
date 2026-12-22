@@ -128,12 +128,34 @@ void main() {
 
     float distChunks = length(center.xz - uCameraPos.xz) * (1.0 / 16.0);
 
-    // Strict single-LOD ring selection: prevents overlapping LOD 1..5 bricks from Z-fighting!
-    // (No hard R_sim circle hole: uHandoffMask + uMcDepth yield pixel-for-pixel to real loaded chunks!)
-    int targetLod = (uForceLod >= 0) ? uForceLod : computeTargetLod(distChunks, uRFullChunks, uSharpnessK);
-    if (lod != targetLod) {
-        bricks[idx].pageAndCounts.w &= ~2u;
-        return;
+    // Exact watertight parent-aligned Chebyshev clipmap ring test (mirrors LodOctreeManager bit-for-bit!)
+    // Mathematically guarantees ZERO gaps and ZERO Z-fighting across all LOD 0..9 rings (up to 196 km!).
+    if (uForceLod >= 0) {
+        if (lod != uForceLod) {
+            bricks[idx].pageAndCounts.w &= ~2u;
+            return;
+        }
+    } else {
+        int bWorld = int(BRICK_DIM) << lod;
+        int bx = int(floor(float(b.originAndLod.x) / float(bWorld) + 0.001));
+        int bz = int(floor(float(b.originAndLod.z) / float(bWorld) + 0.001));
+        int camXi = int(floor(uCameraPos.x));
+        int camZi = int(floor(uCameraPos.z));
+        int ringR = 12;
+        int holeR = 6;
+        int cBx = int(floor(float(camXi) / float(bWorld * 2))) * 2;
+        int cBz = int(floor(float(camZi) / float(bWorld * 2))) * 2;
+        bool inOuter = (bx >= cBx - ringR && bx < cBx + ringR && bz >= cBz - ringR && bz < cBz + ringR);
+        bool inHole = false;
+        if (lod > 0) {
+            int hBx = int(floor(float(camXi) / float(bWorld)));
+            int hBz = int(floor(float(camZi) / float(bWorld)));
+            inHole = (bx >= hBx - holeR && bx < hBx + holeR && bz >= hBz - holeR && bz < hBz + holeR);
+        }
+        if (!inOuter || inHole) {
+            bricks[idx].pageAndCounts.w &= ~2u;
+            return;
+        }
     }
 
     // Frustum cull

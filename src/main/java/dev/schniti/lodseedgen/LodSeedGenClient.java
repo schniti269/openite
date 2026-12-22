@@ -21,6 +21,7 @@ import dev.schniti.lodseedgen.ui.DebugHudOverlay;
 import dev.schniti.lodseedgen.ui.LodConfigScreen;
 import dev.schniti.lodseedgen.worldgen.DefaultDimensionWorldgenPipeline;
 import dev.schniti.lodseedgen.worldgen.DimensionWorldgenPipeline;
+import dev.schniti.lodseedgen.worldgen.GpuStructureStampExtractor;
 import dev.schniti.lodseedgen.worldgen.GpuWorldNoiseExtractor;
 import dev.schniti.lodseedgen.worldgen.NoiseRouterGlslCompiler;
 import dev.schniti.lodseedgen.worldgen.RealWorldgenBrickSampler;
@@ -83,6 +84,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
     private static ZstdDeltaBrickStore deltaStore;
     private static DefaultDimensionWorldgenPipeline activeWorldgenPipeline;
     private static GpuWorldNoiseExtractor gpuNoiseExtractor;
+    private static GpuStructureStampExtractor gpuStructureExtractor;
     private static RealWorldgenBrickSampler realWorldgenSampler;
 
     private static KeyMapping openConfigKey;
@@ -90,6 +92,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
     private static KeyMapping debugHighlightKey;
     private static boolean showHud = true;
     private static boolean debugHighlight = false;
+    private static int debugMode = 0; // 0=OFF, 1=DEPTH HEATMAP, 2=YELLOW MASK
     private static int diagFrameCounter = 0;
     private static boolean pendingDiagLog = false;
     private static boolean meshShadersSupported = false;
@@ -164,11 +167,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
                 showHud = !showHud;
             }
             while (debugHighlightKey.consumeClick()) {
-                debugHighlight = !debugHighlight;
-                pendingDiagLog = true;
-                if (renderer != null) {
-                    renderer.setDebugHighlight(debugHighlight);
-                }
+                setDebugMode((debugMode + 1) % 3);
             }
             if (client.level != null && client.player != null) {
                 config.rSimChunks = Math.max(2, Math.min(64, client.options.renderDistance().get()));
@@ -325,6 +324,11 @@ public final class LodSeedGenClient implements ClientModInitializer {
             var serverLevel = client.getSingleplayerServer().overworld();
             activeWorldSeed = serverLevel.getSeed();
             compileActiveNoiseRouterToGpu(serverLevel);
+            if (gpuStructureExtractor != null) {
+                int pcx = (client.player != null) ? ((int) client.player.getX() >> 4) : 0;
+                int pcz = (client.player != null) ? ((int) client.player.getZ() >> 4) : 0;
+                gpuStructureExtractor.scanAndUpload(serverLevel, pcx, pcz, 128);
+            }
             if (realWorldgenSampler != null) {
                 realWorldgenSampler.setActiveLevel(serverLevel);
             }
@@ -398,6 +402,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
         }
         int dimType = activeWorldgenPipeline.getDimensionTypeId();
         int noiseSsbo = (gpuNoiseExtractor != null) ? gpuNoiseExtractor.getNoiseSsboId() : 0;
+        int structSsbo = (gpuStructureExtractor != null) ? gpuStructureExtractor.getStampSsboId() : 0;
         int dispatched = 0;
 
         if (GPU_GEN_QUERIES[0] == 0) {
@@ -430,7 +435,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
                 GL46.glBeginQuery(org.lwjgl.opengl.GL33.GL_TIME_ELAPSED, curQ);
             }
             // Use batch index `dispatched` (0..63) as scratchSlot so parallel bricks NEVER collide in the 64-slot ring!
-            computePipeline.dispatchBrickGeneration(nextKey, dispatched, activeWorldSeed, dimType, noiseSsbo);
+            computePipeline.dispatchBrickGeneration(nextKey, dispatched, activeWorldSeed, dimType, noiseSsbo, structSsbo);
             genKeys[dispatched] = nextKey;
             genSlots[dispatched] = slot;
             dispatched++;
@@ -525,10 +530,12 @@ public final class LodSeedGenClient implements ClientModInitializer {
 
         if (selftestStage == 0) {
             p.setPos(p.getX(), 95.0, p.getZ());
-            p.setXRot(25.0f);
+            p.setYRot(-115.0f); // Face inland + coastline (forest, beach, hills, shallow water!)
+            p.setXRot(22.0f);
             if (selftestTick == 1) {
                 // Keep config.enabled=true so Photon border_fog stays OFF, suppress LOD draw only for clean Reference!
                 config.enabled = true;
+                config.rMaxChunks = 8192; // 131 km ultra-long-distance horizon benchmark!
                 dev.schniti.lodseedgen.render.IrisDhPipelineBridge.setRenderSuppressedForReference(true);
                 client.options.renderDistance().set(16);
                 LOGGER.info("[lodseedgen-bench] Stage 0: Ground-Truth Reference (RD=16, LOD suppressed, Iris ON)...");
@@ -548,7 +555,8 @@ public final class LodSeedGenClient implements ClientModInitializer {
 
         if (selftestStage >= 1 && selftestStage <= 3) {
             p.setPos(p.getX(), 95.0, p.getZ());
-            p.setXRot(25.0f);
+            p.setYRot(-115.0f);
+            p.setXRot(22.0f);
             int elapsed = selftestTick - selftestStageStartTick;
             int pending = octreeManager.getPendingCount();
             boolean ready = (elapsed >= 30 && pending == 0) || elapsed >= 120;
@@ -574,32 +582,35 @@ public final class LodSeedGenClient implements ClientModInitializer {
             return;
         }
 
-        // Stage 4: Full LOD curve (RD=3) — capture 500m Normal FIRST (zero yellow TAA bleed!), then Yellow debug frames!
+        // Stage 4: Full LOD 0..9 clipmap (12,288 chunks / 196 km!) — panoramic aerial view + Depth Heatmap!
         int elapsed = selftestTick - selftestStageStartTick;
         if (elapsed <= 80) {
-            p.setPos(p.getX(), 500.0, p.getZ());
-            p.setXRot(55.0f);
+            p.setPos(p.getX(), 350.0, p.getZ());
+            p.setYRot(-115.0f);
+            p.setXRot(22.0f);
             if (elapsed == 1) setDebugHighlight(false);
             int pending = octreeManager.getPendingCount();
             if (elapsed == 70 || (elapsed >= 35 && pending == 0)) {
-                LOGGER.info("[lodseedgen-bench] Stage 4 500m ready (fps={}, elapsed={}t, resident={}, pending={}) -> bench_5_horizon_500m.png",
+                LOGGER.info("[lodseedgen-bench] Stage 4 350m panorama ready (fps={}, elapsed={}t, resident={}, pending={}) -> bench_5_horizon_500m.png",
                         client.getFps(), elapsed, octreeManager.getResidentCount(), pending);
                 pendingScreenshotName = "bench_5_horizon_500m.png";
                 selftestStageStartTick = selftestTick - 81;
             }
         } else if (elapsed <= 105) {
             p.setPos(p.getX(), 95.0, p.getZ());
-            p.setXRot(25.0f);
-            if (elapsed == 85) setDebugHighlight(true);
+            p.setYRot(-115.0f);
+            p.setXRot(22.0f);
+            if (elapsed == 85) setDebugMode(1); // Depth / Distance Heatmap!
             if (elapsed == 100) {
-                LOGGER.info("[lodseedgen-bench] Stage 4 curve yellow (fps={}) -> bench_4_curve_yellow.png", client.getFps());
+                LOGGER.info("[lodseedgen-bench] Stage 4 curve depth-heatmap (fps={}, rMax={}c) -> bench_4_curve_yellow.png", client.getFps(), config.rMaxChunks);
                 pendingScreenshotName = "bench_4_curve_yellow.png";
             }
         } else if (elapsed <= 130) {
-            p.setPos(p.getX(), 500.0, p.getZ());
-            p.setXRot(55.0f);
+            p.setPos(p.getX(), 350.0, p.getZ());
+            p.setYRot(-115.0f);
+            p.setXRot(22.0f);
             if (elapsed == 125) {
-                LOGGER.info("[lodseedgen-bench] Stage 4 500m yellow (fps={}) -> bench_5_horizon_500m_yellow.png", client.getFps());
+                LOGGER.info("[lodseedgen-bench] Stage 4 350m panorama depth-heatmap (fps={}, rMax={}c) -> bench_5_horizon_500m_yellow.png", client.getFps(), config.rMaxChunks);
                 pendingScreenshotName = "bench_5_horizon_500m_yellow.png";
             }
         }
@@ -750,9 +761,15 @@ public final class LodSeedGenClient implements ClientModInitializer {
 
         gpuNoiseExtractor = new GpuWorldNoiseExtractor();
         gpuNoiseExtractor.initGpuBuffer();
+        gpuStructureExtractor = new GpuStructureStampExtractor();
+        gpuStructureExtractor.initGpuBuffer();
         Minecraft mcNow = Minecraft.getInstance();
         if (mcNow != null && mcNow.getSingleplayerServer() != null) {
-            compileActiveNoiseRouterToGpu(mcNow.getSingleplayerServer().overworld());
+            var sl = mcNow.getSingleplayerServer().overworld();
+            compileActiveNoiseRouterToGpu(sl);
+            int pcx = (mcNow.player != null) ? ((int) mcNow.player.getX() >> 4) : 0;
+            int pcz = (mcNow.player != null) ? ((int) mcNow.player.getZ() >> 4) : 0;
+            gpuStructureExtractor.scanAndUpload(sl, pcx, pcz, 128);
         }
 
         renderer = new UnifiedLodRenderer(meshShadersSupported);
@@ -792,6 +809,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
         if (renderer != null) renderer.close();
         if (colorBakery != null) colorBakery.close();
         if (gpuNoiseExtractor != null) gpuNoiseExtractor.close();
+        if (gpuStructureExtractor != null) gpuStructureExtractor.close();
         if (hiZCullingPipeline != null) hiZCullingPipeline.close();
         if (chunkHandoffMask != null) chunkHandoffMask.close();
         if (brickMetaTable != null) brickMetaTable.close();
@@ -817,12 +835,17 @@ public final class LodSeedGenClient implements ClientModInitializer {
     public static boolean isSubgroupSupported() { return subgroupSupported; }
     public static boolean isShowHud() { return showHud; }
     public static void setShowHud(boolean show) { showHud = show; }
-    public static boolean isDebugHighlight() { return debugHighlight; }
+    public static boolean isDebugHighlight() { return debugMode != 0; }
+    public static int getDebugMode() { return debugMode; }
     public static void setDebugHighlight(boolean enabled) {
-        debugHighlight = enabled;
+        setDebugMode(enabled ? 2 : 0);
+    }
+    public static void setDebugMode(int mode) {
+        debugMode = Math.max(0, Math.min(2, mode));
+        debugHighlight = (debugMode != 0);
         pendingDiagLog = true;
         if (renderer != null) {
-            renderer.setDebugHighlight(enabled);
+            renderer.setDebugMode(debugMode);
         }
     }
 }

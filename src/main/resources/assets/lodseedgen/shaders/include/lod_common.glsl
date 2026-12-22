@@ -101,7 +101,7 @@ int computeTargetLod(float distChunks, float rFullChunks, float sharpnessK) {
         return 0;
     }
     float raw = sharpnessK * log2(distChunks / rFullChunks) + 1.0;
-    return clamp(int(floor(raw)), 1, 5);
+    return clamp(int(floor(raw)), 1, 9);
 }
 
 // --- Transition Dither Blend Factor ---

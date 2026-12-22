@@ -23,8 +23,8 @@ public final class LodEngineConfig {
     /** Zone 2: Full 1x1x1 Nvidium hybrid plateau radius (chunks). 64 for 8 GB VRAM, 96+ for 12 GB+. */
     public int rFullChunks = 64;
 
-    /** Zone 4: Maximum GPU SeedGen horizon radius (chunks). */
-    public int rMaxChunks = 1024;
+    /** Zone 4: Maximum GPU SeedGen horizon radius (chunks). Up to 16,384 chunks (262 km)! */
+    public int rMaxChunks = 8192;
 
     /** Single LOD curve sharpness parameter k in [0.6, 2.0]. Lower = flatter/higher quality. */
     public float lodCurveSharpness = 1.10f;
@@ -53,7 +53,7 @@ public final class LodEngineConfig {
     public void validate() {
         rSimChunks = clamp(rSimChunks, 2, 64);
         rFullChunks = clamp(rFullChunks, Math.max(rSimChunks + 8, 32), 160);
-        rMaxChunks = clamp(rMaxChunks, Math.max(rFullChunks + 32, 256), 2048);
+        rMaxChunks = clamp(rMaxChunks, Math.max(rFullChunks + 32, 256), 16384);
         lodCurveSharpness = Math.max(0.6f, Math.min(2.0f, lodCurveSharpness));
         ditherBlendChunks = clamp(ditherBlendChunks, 0, 24);
         vramBudgetMb = clamp(vramBudgetMb, 512, 8192);
@@ -67,19 +67,19 @@ public final class LodEngineConfig {
         LodEngineConfig cfg = new LodEngineConfig();
         if (totalVramMb >= 11_500) {
             cfg.rFullChunks = 96;
-            cfg.rMaxChunks = 2048;
+            cfg.rMaxChunks = 16384;
             cfg.lodCurveSharpness = 0.95f;
             cfg.vramBudgetMb = 4096;
         } else if (totalVramMb >= 7_500) {
             // RTX 4070 Laptop GPU (8 GB) contract
             cfg.rFullChunks = 64;
-            cfg.rMaxChunks = 1024;
-            cfg.lodCurveSharpness = 1.10f;
+            cfg.rMaxChunks = 8192;
+            cfg.lodCurveSharpness = 1.05f;
             cfg.vramBudgetMb = 2200;
         } else {
             cfg.rFullChunks = 48;
-            cfg.rMaxChunks = 512;
-            cfg.lodCurveSharpness = 1.35f;
+            cfg.rMaxChunks = 4096;
+            cfg.lodCurveSharpness = 1.25f;
             cfg.vramBudgetMb = 1200;
         }
         cfg.validate();

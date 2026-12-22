@@ -13,7 +13,7 @@ import org.lwjgl.opengl.GL46;
 public final class ComputeTerrainPipeline implements AutoCloseable {
     private static final int WORKGROUP_SIZE = 4; // 4x4x4 = 64 invocations per workgroup
     private static final int VOXELS_PER_BRICK = QuantizedBrickPool.BRICK_VOXELS;
-    public static final int DEFAULT_MAX_RESIDENT_BRICKS = 8192;
+    public static final int DEFAULT_MAX_RESIDENT_BRICKS = 16384;
     private static final int SCRATCH_VOXEL_SLOTS = 64; // 8 MB ring buffer (voxels are immediately meshed to QuadPool!)
 
     private final int maxResidentBricks;
@@ -104,6 +104,10 @@ public final class ComputeTerrainPipeline implements AutoCloseable {
     }
 
     public void dispatchBrickGeneration(long nodeKey, int scratchSlot, long worldSeed, int dimensionType, int noiseSsboId) {
+        dispatchBrickGeneration(nodeKey, scratchSlot, worldSeed, dimensionType, noiseSsboId, 0);
+    }
+
+    public void dispatchBrickGeneration(long nodeKey, int scratchSlot, long worldSeed, int dimensionType, int noiseSsboId, int structureSsboId) {
         int lod = LodNodeKey.unpackLod(nodeKey);
         int voxelStep = LodNodeKey.voxelSizeBlocks(lod);
         int brickWorldSize = LodOctreeManager.SECTION_VOXELS * voxelStep;
@@ -116,6 +120,9 @@ public final class ComputeTerrainPipeline implements AutoCloseable {
         GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 0, voxelSsboId);
         if (noiseSsboId != 0) {
             GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 1, noiseSsboId);
+        }
+        if (structureSsboId != 0) {
+            GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 2, structureSsboId);
         }
 
         GL46.glUniform1i(uWorldSeedLoc, (int) (worldSeed ^ (worldSeed >>> 32)));

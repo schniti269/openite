@@ -79,7 +79,7 @@ public final class NoiseRouterGlslCompiler {
         out.append("    outHumidity = ").append(vegVar).append(";\n");
         out.append("}\n");
 
-        // Sanity-probe real CPU preliminarySurfaceLevel vs ChunkGenerator.getBaseHeight at 4 points
+        // Sanity-probe real CPU preliminarySurfaceLevel vs ChunkGenerator.getBaseHeight
         DensityFunction psl = router.preliminarySurfaceLevel();
         var gen = level.getChunkSource().getGenerator();
         var rs = level.getChunkSource().randomState();
@@ -196,7 +196,7 @@ public final class NoiseRouterGlslCompiler {
             int scanStep = 4;
             ssa2dBody.append("    float ").append(varName).append(" = float(").append(Math.max(lower, -32)).append(");\n");
             ssa2dBody.append("    {\n");
-            ssa2dBody.append("        int hi = min(int(floor(").append(upperVar).append(" / 4.0)) * 4, 192);\n");
+            ssa2dBody.append("        int hi = min(int(floor(").append(upperVar).append(" / 4.0)) * 4, 320);\n");
             ssa2dBody.append("        int lo = max(").append(lower).append(", -32);\n");
             ssa2dBody.append("        for (int y = hi; y >= lo; y -= ").append(scanStep).append(") {\n");
             ssa2dBody.append("            float _y = float(y);\n");
@@ -209,7 +209,7 @@ public final class NoiseRouterGlslCompiler {
             String midExpr = emitInlineYExpr(densDf, "_m");
             ssa2dBody.append("                    if (").append(midExpr).append(" > 0.0) _a = _m; else _b = _m;\n");
             ssa2dBody.append("                }\n");
-            ssa2dBody.append("                ").append(varName).append(" = _a - 3.0;\n");
+            ssa2dBody.append("                ").append(varName).append(" = _a;\n");
             ssa2dBody.append("                break;\n");
             ssa2dBody.append("            }\n");
             ssa2dBody.append("        }\n");
@@ -221,6 +221,58 @@ public final class NoiseRouterGlslCompiler {
         String expr = build2DExpr(df);
         ssa2dBody.append("    float ").append(varName).append(" = ").append(expr).append(";\n");
         ssa2dVars.put(df, varName);
+        return varName;
+    }
+
+    /** Checks if a Y-dependent DensityFunction contains any 3D Noise/ShiftedNoise/Shift (expensive inside Y-loop). */
+    private boolean has3dNoise(Object obj) {
+        if (obj == null) return false;
+        if (obj instanceof DensityFunction df) {
+            df = unwrapTransparent(df);
+            if (!isYDependent(df)) return false;
+            String cn = df.getClass().getSimpleName();
+            return switch (cn) {
+                case "Noise", "ShiftedNoise", "Shift" -> true;
+                case "Mapped", "MulOrAdd", "Clamp" -> has3dNoise(invokeNoArg(df, "input"));
+                case "Ap2" -> has3dNoise(invokeNoArg(df, "argument1")) || has3dNoise(invokeNoArg(df, "argument2"));
+                case "RangeChoice" -> has3dNoise(invokeNoArg(df, "input"))
+                        || has3dNoise(invokeNoArg(df, "whenInRange"))
+                        || has3dNoise(invokeNoArg(df, "whenOutOfRange"));
+                case "Spline" -> has3dNoise(invokeNoArg(df, "spline"));
+                default -> false;
+            };
+        }
+        if (obj instanceof CubicSpline.Multipoint<?> mp) {
+            if (has3dNoise(extractSplineCoord(mp))) return true;
+            for (CubicSpline<?> v : mp.values()) {
+                if (has3dNoise(v)) return true;
+            }
+        }
+        return false;
+    }
+
+    /** Compiles an unbiased top-down surface scan over a 2D-hoisted density function (e.g. initialDensityWithoutJaggedness). */
+    private String compileSurfaceScan(DensityFunction densDf, int lowerY, int upperY) {
+        hoist2DSubtrees(densDf);
+        String varName = "v_" + (varCounter++);
+        ssa2dBody.append("    float ").append(varName).append(" = float(").append(lowerY).append(");\n");
+        ssa2dBody.append("    {\n");
+        ssa2dBody.append("        for (int y = ").append(upperY).append("; y >= ").append(lowerY).append("; y -= 4) {\n");
+        ssa2dBody.append("            float _y = float(y);\n");
+        String densExpr = emitInlineYExpr(densDf, "_y");
+        ssa2dBody.append("            if (").append(densExpr).append(" > 0.0) {\n");
+        ssa2dBody.append("                float _a = _y;\n");
+        ssa2dBody.append("                float _b = _y + 4.0;\n");
+        ssa2dBody.append("                for (int _r = 0; _r < 2; _r++) {\n");
+        ssa2dBody.append("                    float _m = 0.5 * (_a + _b);\n");
+        String midExpr = emitInlineYExpr(densDf, "_m");
+        ssa2dBody.append("                    if (").append(midExpr).append(" > 0.0) _a = _m; else _b = _m;\n");
+        ssa2dBody.append("                }\n");
+        ssa2dBody.append("                ").append(varName).append(" = _a;\n");
+        ssa2dBody.append("                break;\n");
+        ssa2dBody.append("            }\n");
+        ssa2dBody.append("        }\n");
+        ssa2dBody.append("    }\n");
         return varName;
     }
 

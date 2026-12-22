@@ -454,7 +454,7 @@ public final class IrisDhPipelineBridge {
                 GL20.glUniform3f(pass.locCameraPos, (float) camPos.x, (float) camPos.y, (float) camPos.z);
             }
             if (pass.locDebugHighlight >= 0) {
-                GL20.glUniform1i(pass.locDebugHighlight, renderer.isDebugHighlight() ? 1 : 0);
+                GL20.glUniform1i(pass.locDebugHighlight, renderer.getDebugMode());
             }
             if (pass.locReverseZ >= 0) {
                 GL20.glUniform1i(pass.locReverseZ, reverseZ ? 1 : 0);
@@ -648,7 +648,8 @@ public final class IrisDhPipelineBridge {
 
                 int lodMapDhMaterial(uint matId) {
                     if (matId == 2u || matId == 20u) return 13; // DH_BLOCK_GRASS
-                    if (matId == 16u || matId == 17u || matId == 18u) return 1; // DH_BLOCK_LEAVES
+                    if (matId == 16u || matId == 17u || matId == 18u || matId == 24u) return 1; // DH_BLOCK_LEAVES
+                    if (matId == 21u || matId == 22u) return 3; // DH_BLOCK_WOOD
                     if (matId == 5u) return 9; // DH_BLOCK_SAND
                     if (matId == 3u) return 8; // DH_BLOCK_SNOW
                     if (matId == 4u || matId == 14u) return 12; // DH_BLOCK_WATER
@@ -685,6 +686,10 @@ public final class IrisDhPipelineBridge {
                     float scale = float(1 << b.originAndLod.w);
                     vec3 localPos = lodExpandCorner(face, lpos, sz, corner) * scale;
                     vec3 worldPos = vec3(b.originAndLod.xyz) + localPos;
+                    // Keep ocean water top surface 100% flush at Y=63.0 across ALL LOD 0..9 rings (zero seams!)
+                    if (matId == 4u && face == 1u) {
+                        worldPos.y = 63.0;
+                    }
 
                     uvec2 m = lodMaterials[min(matId, 1023u)];
                     vec4 albedo = vec4(
@@ -699,7 +704,8 @@ public final class IrisDhPipelineBridge {
                     _vert_normal = LOD_FACE_NORMALS[min(face, 5u)];
                     dhMaterialId = lodMapDhMaterial(matId);
                     _vert_tex_light_coord = vec2(0.5 / 16.0, 15.5 / 16.0);
-                    _vert_color = (uLodDebugHighlight != 0) ? vec4(1.0, 0.96, 0.0, 1.0) : vec4(albedo.rgb, (matId == 4u) ? 0.85 : 1.0);
+                    vec3 vertRgb = (matId == 4u) ? (albedo.rgb * 0.69) : albedo.rgb;
+                    _vert_color = (uLodDebugHighlight != 0) ? vec4(1.0, 0.96, 0.0, 1.0) : vec4(vertRgb, (matId == 4u) ? 0.85 : 1.0);
                     iris_vBlockPos = worldPos;
                     iris_TexId = uvec2(matId, face);
 
@@ -726,9 +732,31 @@ public final class IrisDhPipelineBridge {
                 in vec3 vLodTintColor;
                 layout(std430, binding = 4) readonly buffer LodMatUvTable { vec4 lodMatUvs[]; };
                 uniform sampler2D uLodBlockAtlas;
+                uniform vec3 uLodCameraPos;
                 uniform int uLodDebugHighlight;
                 uniform int uLodReverseZ;
                 uniform vec2 uLodViewportSize;
+
+                vec3 lodDistanceHeatmap(float distBlocks, float worldY) {
+                    // Log2 distance heatmap: 64m (red) -> 512m (yellow) -> 2km (green) -> 8km (cyan) -> 32km (blue) -> 131km+ (magenta)
+                    float logD = log2(max(distBlocks, 64.0) / 64.0);
+                    float t = clamp(logD / 11.0, 0.0, 1.0);
+                    vec3 c;
+                    if (t < 0.25) {
+                        c = mix(vec3(0.95, 0.12, 0.08), vec3(1.00, 0.85, 0.05), t * 4.0);
+                    } else if (t < 0.50) {
+                        c = mix(vec3(1.00, 0.85, 0.05), vec3(0.10, 0.88, 0.25), (t - 0.25) * 4.0);
+                    } else if (t < 0.75) {
+                        c = mix(vec3(0.10, 0.88, 0.25), vec3(0.05, 0.55, 1.00), (t - 0.50) * 4.0);
+                    } else {
+                        c = mix(vec3(0.05, 0.55, 1.00), vec3(0.92, 0.15, 0.95), (t - 0.75) * 4.0);
+                    }
+                    // Crisp dark contour ring at every power-of-2 distance (128m, 256m, 512m, 1km, 2km, 4km, 8km, 16km, 32km, 64km, 128km)
+                    float ring = smoothstep(0.0, 0.035, abs(fract(logD) - 0.5) * 2.0);
+                    float contour = (fract(logD) < 0.035) ? 0.35 : 1.0;
+                    float relief = 0.72 + 0.28 * clamp((worldY - 50.0) / 160.0, 0.0, 1.0);
+                    return c * contour * relief;
+                }
                 """);
         if (!Pattern.compile("\\buniform\\s+sampler2D\\s+depthtex0\\b").matcher(frag).find()) {
             header.append("uniform sampler2D depthtex0;\n");
@@ -740,7 +768,7 @@ public final class IrisDhPipelineBridge {
         // - dh_terrain (opaque): discards water (matId == 4) so the REAL seabed renders into colortex1 + dhDepthTex1!
         // - dh_water (translucent): keeps ONLY water (matId == 4) so Photon renders animated reflective ocean water!
         String matFilter = isWaterPass
-                ? "if (vLodMatId != 4u) { discard; }\n"
+                ? "if (vLodMatId != 4u || vLodFace != 1u) { discard; }\n"
                 : "if (vLodMatId == 4u && uLodDebugHighlight == 0) { discard; }\n";
 
         String mainPrefix = """
@@ -764,7 +792,10 @@ public final class IrisDhPipelineBridge {
             Matcher gbuf0Matcher = gbuf0Pattern.matcher(frag);
             if (gbuf0Matcher.find()) {
                 String atlasOverride = """
-                        if (uLodDebugHighlight != 0) {
+                        if (uLodDebugHighlight == 1) {
+                            float distM = length(vLodWorldPos.xz - uLodCameraPos.xz);
+                            adjusted_color = lodDistanceHeatmap(distM, vLodWorldPos.y);
+                        } else if (uLodDebugHighlight == 2) {
                             adjusted_color = vec3(1.0, 0.96, 0.0);
                         } else {
                             vec4 uvRect = lodMatUvs[min(vLodMatId, 1023u)];

@@ -5,6 +5,35 @@
 
 ---
 
+## Iteration 42 — Watertight `LOD 0..9` Clipmap (**196 km / 12,288 Chunks**, **116 FPS**, **111,457 ch/s**, Zero Ocean Seams!)
+
+**Breakthroughs (Iterations 38–42):**
+- Replaced circular `targetLod` culling with a **mathematically watertight parent-aligned Chebyshev clipmap (`LOD 0..9`)** — **0% ring gaps, 0% Z-fighting** across **12,288 chunks (196 km radius!)** in just **8,496 resident bricks** (`pending = 0`).
+- Snapped `dh_water` top faces to `Y = 63.0` across all 10 LOD levels (`LOD 0..9`) and added Photon tint compensation (`0.69×`) — **zero water seams across the entire 196 km ocean**.
+- Added **Mod-Agnostic GPU Structure Stamp SSBO** (`GpuStructureStampExtractor`, scans all 17 vanilla + modded `StructureSet`s in `~470 ms`), 3D GPU trees, seabed kelp/strata, and a **Log-Distance Depth Heatmap** (`[P]` cycles `OFF -> Depth Heatmap -> Yellow Mask`).
+
+| Stage | View | FPS | True GPU Gen (`GL_TIME_ELAPSED`) | Draw (`cull` / `opaque` / `water`) | Resident / Pending |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| Stage 0 | Ground-Truth Reference (`RD=16`, Photon ON) | **114** | — | — | — |
+| Stage 1 | `RD=6` + GPU `LOD 0` | **86** | **111,457 ch/s** (`2.30 ms`) | `0.02 / 0.05 / 0.04 ms` | `2,880` / `0` |
+| Stage 2 | `RD=6` + GPU `LOD 1` | **115** | **106,564 ch/s** (`2.40 ms`) | `0.01 / 0.05 / 0.07 ms` | `2,304` / `0` |
+| Stage 3 | `RD=6` + GPU `LOD 2` | **102** | **108,459 ch/s** (`2.36 ms`) | `0.01 / 0.04 / 0.04 ms` | `1,152` / `0` |
+| Stage 4 | `350m` Panorama (**12,288c / 196 km!**) | **116** | — | — | `8,496` / `0` |
+| Stage 4 | Ground / `350m` **Depth Heatmap** | **113 / 112** | — | — | `8,496` / `0` |
+
+### Iteration 42 Visual Captures (Cloud-Free Photon)
+| `350m` Panorama (**196 km Horizon, 116 FPS, Zero Ocean Seams**) | `350m` **Log-Distance Depth Heatmap** (`128m` Red → `196 km` Magenta!) |
+| :---: | :---: |
+| ![350m 196km Panorama](benchmarks/iter42/bench_5_horizon_500m.png) | ![350m Depth Heatmap](benchmarks/iter42/bench_5_horizon_500m_yellow.png) |
+
+| Ground View `LOD 1` (`115 FPS`, **106k ch/s**) | Ground View **Depth Heatmap** (`113 FPS`) |
+| :---: | :---: |
+| ![LOD 1](benchmarks/iter42/bench_2_lod1.png) | ![Curve Heatmap](benchmarks/iter42/bench_4_curve_yellow.png) |
+
+> **Active Investigation (Next Iteration 43):** Deep inspection of `bench_0_reference_real.png` vs `bench_1_lod0.png` revealed a **1:1 terrain height discrepancy** between GPU `evalCompiledColumn()` and real Tectonic `ChunkGenerator.getBaseHeight()` (spotted `pow(negative, 3.0)` NaN in GLSL `SQUEEZE` + auditing `ImprovedNoise`/`PerlinNoise` parity). Fixing this to 0-block error is top priority in Iteration 43.
+
+---
+
 ## Iteration 37 — MC 26.2 Reverse-Z DH Depth Fix (**30.78 dB PSNR, MAE 4.92/255, 118–119 FPS!**)
 
 **Root-Cause Breakthrough:** Iris 1.11.4 on Minecraft 26.2 patches `dh_terrain` / `dh_water` to **Reverse-Z (`GL_ZERO_TO_ONE`, sky = `0.0`, closer = larger)**; our bridge had been forcing `GL_NEGATIVE_ONE_TO_ONE` + `glClearDepth(1.0)` + `GL_LEQUAL`, which caused seabed to occlude water, killed volumetric clouds, and distorted water wave scale. Switching `IrisDhPipelineBridge` to MC 26.2's native Reverse-Z (`GL_ZERO_TO_ONE`, `glClearDepth(0.0)`, `GL_GEQUAL`) fixed all three in one shot:

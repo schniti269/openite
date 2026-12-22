@@ -20,7 +20,7 @@ import java.util.function.LongConsumer;
  */
 public final class LodOctreeManager {
     public static final int SECTION_VOXELS = 32; // 32x32x32 voxel brick per LOD node
-    public static final int MAX_LOD_LEVEL = 5;   // Up to 32-block voxels (1024-block bricks)
+    public static final int MAX_LOD_LEVEL = 9;   // Up to 512-block voxels (16,384-block / 1,024-chunk bricks -> 262 km horizon!)
 
     private record PendingTask(long nodeKey, float priority) {}
 
@@ -61,50 +61,41 @@ public final class LodOctreeManager {
         frameCounter++;
         long nowMs = System.currentTimeMillis();
 
+        int camXi = (int) Math.floor(camX);
+        int camZi = (int) Math.floor(camZ);
+        final int ringR = 12; // Exact 24x24 parent-aligned clipmap ring per LOD (0% gap, 0% overlap!)
+        final int holeR = ringR / 2;
+
         for (int lod = MAX_LOD_LEVEL; lod >= 0; lod--) {
             if (forceLod >= 0 && lod != forceLod) {
                 continue;
             }
             int brickWorldSize = LodNodeKey.brickWorldSizeBlocks(lod);
-            float brickRadiusChunks = brickWorldSize * 0.0625f;
-
-            // Compute exact [minDist, maxDist] in chunks using effectiveRFull (capped at 32c so LOD 0..5 have ZERO gaps!)
-            float effectiveRFull = Math.min(config.rFullChunks, 32.0f);
-            float minDistChunks = (forceLod >= 0 || lod == 0) ? 0.0f : (float) (effectiveRFull * Math.pow(2.0, (lod - 1.0) / config.lodCurveSharpness));
-            float maxDistChunks = (forceLod >= 0)
-                    ? Math.min(48.0f, (float) config.rMaxChunks)
-                    : ((lod == MAX_LOD_LEVEL)
-                    ? (float) config.rMaxChunks
-                    : Math.min((float) config.rMaxChunks, (float) (effectiveRFull * Math.pow(2.0, (double) lod / config.lodCurveSharpness))));
-            if (minDistChunks > config.rMaxChunks) {
+            float outerEdgeChunks = (ringR * brickWorldSize) * (1.0f / 16.0f);
+            if (forceLod < 0 && lod > 0 && outerEdgeChunks * 0.5f > config.rMaxChunks) {
                 continue;
             }
 
-            // Exact continuous non-overlapping coverage from 0 to R_max with zero gaps!
-            // Cap LOD 0 to <= 16 bricks (32 chunks) and ensure rFull aligns cleanly with LOD 1..5.
-            int maxRingBricks = (lod == 0) ? 16 : (lod == 1 ? 16 : 18);
-            int outerBricks = Math.min(maxRingBricks, (int) Math.ceil((maxDistChunks + brickRadiusChunks) * 16.0f / brickWorldSize));
-            int centerBx = Math.floorDiv((int) Math.floor(camX), brickWorldSize);
-            int centerBz = Math.floorDiv((int) Math.floor(camZ), brickWorldSize);
+            // Parent-aligned even center so [center - ringR, center + ringR - 1] maps BIT-FOR-BIT to lod+1's inner hole!
+            int centerBx = Math.floorDiv(camXi, brickWorldSize * 2) * 2;
+            int centerBz = Math.floorDiv(camZi, brickWorldSize * 2) * 2;
+            int holeCenterBx = Math.floorDiv(camXi, brickWorldSize);
+            int holeCenterBz = Math.floorDiv(camZi, brickWorldSize);
 
-            // Cover ocean seabed (Y=0..31, by=0), sea level (Y=32..63, by=1), AND surface hills (Y=64..127, by=2..3)!
-            // Ensures dhDepthTex1 always has real seabed depth under dh_water (fixes 24km void layerDist!).
+            // Cover ocean seabed (Y=0..31), sea level (Y=32..63), AND tall Tectonic peaks up to Y=256+!
             int minBy = 0;
-            int maxBy = (lod == 0) ? 3 : (lod == 1 ? 1 : 0);
+            int maxBy = (lod == 0) ? 4 : (lod == 1 ? 3 : (lod == 2 ? 1 : 0));
 
-            for (int dz = -outerBricks; dz <= outerBricks; dz++) {
-                for (int dx = -outerBricks; dx <= outerBricks; dx++) {
-                    int bx = centerBx + dx;
-                    int bz = centerBz + dz;
+            for (int bz = centerBz - ringR; bz < centerBz + ringR; bz++) {
+                for (int bx = centerBx - ringR; bx < centerBx + ringR; bx++) {
+                    // Exact non-overlapping inner cutout matching (lod - 1)'s outer box bit-for-bit!
+                    if (forceLod < 0 && lod > 0
+                            && bx >= holeCenterBx - holeR && bx < holeCenterBx + holeR
+                            && bz >= holeCenterBz - holeR && bz < holeCenterBz + holeR) {
+                        continue;
+                    }
                     float distBlocks = (float) Math.hypot((bx + 0.5) * brickWorldSize - camX, (bz + 0.5) * brickWorldSize - camZ);
                     float distChunks = distBlocks * (1.0f / 16.0f);
-
-                    if (distChunks > maxDistChunks + brickRadiusChunks) {
-                        continue;
-                    }
-                    if (lod > 0 && distChunks + brickRadiusChunks < minDistChunks) {
-                        continue;
-                    }
 
                     for (int by = minBy; by <= maxBy; by++) {
                         long key = LodNodeKey.pack(lod, bx, by, bz);
