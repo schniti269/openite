@@ -3,9 +3,10 @@
   "id": "lodseedgen",
   "version": "${version}",
   "name": "Openite",
-  "description": "Open-source OpenGL 4.6 GPU-accelerated LOD terrain generator and renderer for Fabric, Sodium, and Iris Shaders.",
+  "description": "All-in-one GPU render distance, LOD and chunk generation mod for Fabric, Sodium, and Iris Shaders.",
   "authors": ["schniti269"],
   "contact": {
+    "homepage": "https://modrinth.com/mod/openite",
     "sources": "https://github.com/schniti269/openite",
     "issues": "https://github.com/schniti269/openite/issues"
   },
