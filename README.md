@@ -130,9 +130,12 @@ Run the automated 3-biome clinical semantic benchmark harness:
 
 ## License & Credits
 
-See [`LICENSE`](LICENSE). Openite is written completely clean-room from scratch. Architectural concepts were informed by the open Minecraft rendering community, including Nvidium, Voxy, Sodium, Iris, and SeedLOD.
+See [`LICENSE`](LICENSE). Openite is written completely clean-room from scratch. Its architecture was informed by studying open-source projects in the Minecraft rendering community—including Nvidium, Voxy, Sodium, Iris, and SeedLOD—to understand what each does well, where their trade-offs lie, and how a new contender might push things further.
 
+Huge thanks and gratitude to everyone who makes these mods open source. They are an incredible resource for learning real-world computer graphics techniques. My own GPU background comes mostly from machine learning rather than graphics, so my goal with Openite was to take the intuition I've built optimizing heavy compute pipelines and channel it into a rendering pipeline.
 
+A quick message to everyone building cool things: **open-source your work!** You never know who will learn from it.
 
-<img width="1024" height="1024" alt="image" src="https://github.com/user-attachments/assets/294649d3-48ba-4337-ad7f-98ba1876bc1a" />
-Openite icon
+<p align="center">
+  <img width="180" alt="Openite icon" src="https://github.com/user-attachments/assets/294649d3-48ba-4337-ad7f-98ba1876bc1a" />
+</p>
