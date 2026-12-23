@@ -116,6 +116,7 @@ public final class GpuBiomeLutExtractor implements AutoCloseable {
             int seaLevel = (settings != null) ? settings.seaLevel() : gen.getSeaLevel();
             SurfaceRules.RuleSource surfaceRule = (settings != null) ? settings.surfaceRule() : null;
 
+            var wgCtx = new net.minecraft.world.level.levelgen.WorldGenerationContext(gen, level);
             List<BiomeEntry> palette = new ArrayList<>(64);
             Map<Biome, Integer> biomeToIdx = new HashMap<>(128);
             byte[] lut = new byte[LUT_ENTRIES];
@@ -133,7 +134,7 @@ public final class GpuBiomeLutExtractor implements AutoCloseable {
                                 for (int it = 0; it < DIM_T; it++) {
                                     float t = -0.95f + 1.90f * (it + 0.5f) / DIM_T;
                                     Holder<Biome> holder = mnbs.getNoiseBiome(Climate.target(t, h, c, e, 0.0f, w));
-                                    int idx = registerBiome(level, holder, surfaceRule, seaLevel, defaultBlockMat, defaultFluidMat, palette, biomeToIdx);
+                                    int idx = registerBiome(level, wgCtx, holder, surfaceRule, seaLevel, defaultBlockMat, defaultFluidMat, palette, biomeToIdx);
                                     lut[ptr++] = (byte) idx;
                                 }
                             }
@@ -142,7 +143,7 @@ public final class GpuBiomeLutExtractor implements AutoCloseable {
                 }
             } else {
                 Holder<Biome> fallback = source.getNoiseBiome(0, 16, 0, sampler);
-                int idx = registerBiome(level, fallback, surfaceRule, seaLevel, defaultBlockMat, defaultFluidMat, palette, biomeToIdx);
+                int idx = registerBiome(level, wgCtx, fallback, surfaceRule, seaLevel, defaultBlockMat, defaultFluidMat, palette, biomeToIdx);
                 for (int i = 0; i < LUT_ENTRIES; i++) {
                     lut[i] = (byte) idx;
                 }
@@ -196,6 +197,7 @@ public final class GpuBiomeLutExtractor implements AutoCloseable {
 
     private static int registerBiome(
             ServerLevel level,
+            net.minecraft.world.level.levelgen.WorldGenerationContext wgCtx,
             Holder<Biome> holder,
             SurfaceRules.RuleSource surfaceRule,
             int seaLevel,
@@ -216,8 +218,8 @@ public final class GpuBiomeLutExtractor implements AutoCloseable {
 
         // 1. Evaluate REAL SurfaceRules.RuleSource for this biome (zero hardcoded biome name strings!)
         int probeY = Math.max(seaLevel + 16, 80);
-        BlockState topState = evalRule(surfaceRule, holder, biomeKey, b, probeY, seaLevel, 0, false);
-        BlockState subState = evalRule(surfaceRule, holder, biomeKey, b, probeY, seaLevel, 1, true);
+        BlockState topState = evalRule(surfaceRule, wgCtx, holder, biomeKey, b, probeY, seaLevel, 0, false);
+        BlockState subState = evalRule(surfaceRule, wgCtx, holder, biomeKey, b, probeY, seaLevel, 1, true);
         int topMat = (topState != null && !topState.isAir()) ? LodSeedGenClient.getRealBlockMaterialId(topState) : defaultBlockMat;
         int subMat = (subState != null && !subState.isAir()) ? LodSeedGenClient.getRealBlockMaterialId(subState) : defaultBlockMat;
 
@@ -256,28 +258,35 @@ public final class GpuBiomeLutExtractor implements AutoCloseable {
                 int tm = LodSeedGenClient.getRealBlockMaterialId(trunkSt);
                 if (lm <= 0) continue;
 
-                // Estimate per-chunk tree count from live PlacementModifiers
-                double countPerChunk = 1.0;
+                // Estimate per-chunk tree count from live PlacementModifiers (default 0.0 so plains don't become forests!)
+                double countPerChunk = 0.0;
+                boolean hasCount = false;
                 for (PlacementModifier mod : pf.placement()) {
                     if (mod instanceof CountPlacement cp) {
-                        countPerChunk = Math.max(countPerChunk, extractIntProviderMean(cp));
+                        countPerChunk = extractIntProviderMean(cp);
+                        hasCount = true;
                     } else if (mod instanceof NoiseBasedCountPlacement nbcp) {
-                        countPerChunk = Math.max(countPerChunk, extractIntField(nbcp, "noiseToCountRatio", 4));
+                        countPerChunk = extractIntField(nbcp, "noiseToCountRatio", 2);
+                        hasCount = true;
                     } else if (mod instanceof RarityFilter rf) {
                         int chance = Math.max(1, extractIntField(rf, "chance", 1));
-                        countPerChunk /= chance;
+                        countPerChunk = (hasCount ? countPerChunk : 1.0) / chance;
+                        hasCount = true;
                     } else {
                         String cname = mod.getClass().getSimpleName();
                         if (cname.contains("CountOnEveryLayer")) {
-                            countPerChunk = Math.max(countPerChunk, 8.0);
+                            countPerChunk = Math.max(countPerChunk, 6.0);
+                            hasCount = true;
                         }
                     }
                 }
-                // Map trees-per-chunk (0.05 .. 16+) into 0..230 GPU spawn probability
-                int dens = (int) Math.round(Math.min(230.0, Math.max(4.0, (countPerChunk / 12.0) * 210.0)));
+                if (!hasCount) countPerChunk = 0.25;
+                // Map real trees-per-chunk (0.05 plains .. 16+ jungle) cleanly into 0..230 GPU spawn probability
+                int dens = (int) Math.round(Math.min(230.0, (countPerChunk / 12.0) * 210.0));
+                if (countPerChunk > 0.01 && dens < 1) dens = 1;
                 int h = 4;
                 try {
-                    h = Math.max(2, Math.min(12, tc.trunkPlacer.getTreeHeight(rng)));
+                    h = Math.max(2, Math.min(24, tc.trunkPlacer.getTreeHeight(rng)));
                 } catch (Throwable ignored) {}
 
                 if (dens > bestDensity) {
@@ -307,6 +316,7 @@ public final class GpuBiomeLutExtractor implements AutoCloseable {
      */
     private static BlockState evalRule(
             SurfaceRules.RuleSource rule,
+            net.minecraft.world.level.levelgen.WorldGenerationContext wgCtx,
             Holder<Biome> biomeHolder,
             ResourceKey<Biome> biomeKey,
             Biome biome,
@@ -326,7 +336,7 @@ public final class GpuBiomeLutExtractor implements AutoCloseable {
                 List<SurfaceRules.RuleSource> seq = (List<SurfaceRules.RuleSource>) getFieldValue(rule, "sequence");
                 if (seq != null) {
                     for (SurfaceRules.RuleSource child : seq) {
-                        BlockState res = evalRule(child, biomeHolder, biomeKey, biome, y, seaLevel, stoneDepthAbove, isSteep);
+                        BlockState res = evalRule(child, wgCtx, biomeHolder, biomeKey, biome, y, seaLevel, stoneDepthAbove, isSteep);
                         if (res != null) return res;
                     }
                 }
@@ -335,8 +345,8 @@ public final class GpuBiomeLutExtractor implements AutoCloseable {
             if (cls.equals("TestRuleSource")) {
                 SurfaceRules.ConditionSource cond = (SurfaceRules.ConditionSource) getFieldValue(rule, "ifTrue");
                 SurfaceRules.RuleSource thenRun = (SurfaceRules.RuleSource) getFieldValue(rule, "thenRun");
-                if (evalCondition(cond, biomeHolder, biomeKey, biome, y, seaLevel, stoneDepthAbove, isSteep)) {
-                    return evalRule(thenRun, biomeHolder, biomeKey, biome, y, seaLevel, stoneDepthAbove, isSteep);
+                if (evalCondition(cond, wgCtx, biomeHolder, biomeKey, biome, y, seaLevel, stoneDepthAbove, isSteep)) {
+                    return evalRule(thenRun, wgCtx, biomeHolder, biomeKey, biome, y, seaLevel, stoneDepthAbove, isSteep);
                 }
                 return null;
             }
@@ -346,6 +356,7 @@ public final class GpuBiomeLutExtractor implements AutoCloseable {
 
     private static boolean evalCondition(
             SurfaceRules.ConditionSource cond,
+            net.minecraft.world.level.levelgen.WorldGenerationContext wgCtx,
             Holder<Biome> biomeHolder,
             ResourceKey<Biome> biomeKey,
             Biome biome,
@@ -370,7 +381,7 @@ public final class GpuBiomeLutExtractor implements AutoCloseable {
             }
             if (cls.equals("NotConditionSource")) {
                 SurfaceRules.ConditionSource target = (SurfaceRules.ConditionSource) getFieldValue(cond, "target");
-                return !evalCondition(target, biomeHolder, biomeKey, biome, y, seaLevel, stoneDepthAbove, isSteep);
+                return !evalCondition(target, wgCtx, biomeHolder, biomeKey, biome, y, seaLevel, stoneDepthAbove, isSteep);
             }
             if (cls.equals("StoneDepthCheck")) {
                 int offset = extractIntField(cond, "offset", 0);
@@ -397,7 +408,14 @@ public final class GpuBiomeLutExtractor implements AutoCloseable {
                 return false;
             }
             if (cls.equals("YConditionSource")) {
-                return true; // Assume within normal surface Y range for biome probe
+                Object anchorObj = getFieldValue(cond, "anchor");
+                if (anchorObj instanceof net.minecraft.world.level.levelgen.VerticalAnchor va && wgCtx != null) {
+                    return y >= va.resolveY(wgCtx);
+                }
+                return false;
+            }
+            if (cls.equals("VerticalGradientConditionSource")) {
+                return false; // Bedrock/deepslate deep-underground gradients do not apply at surface Y
             }
             if (cls.equals("NoiseThresholdConditionSource")) {
                 double minT = extractDoubleField(cond, "minThreshold", -1.0);

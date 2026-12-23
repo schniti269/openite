@@ -587,7 +587,9 @@ public final class LodSeedGenClient implements ClientModInitializer {
             if (slot < 0) break;
             if (quads.length > 0) {
                 long byteOffset = (long) slot * UnifiedLodRenderer.MAX_QUADS_PER_BRICK * Long.BYTES;
-                GL46.glNamedBufferSubData(quadAllocator.getQuadPoolSsboId(), byteOffset, quads);
+                if (byteOffset + (long) quads.length * Long.BYTES <= quadAllocator.getBudgetBytes()) {
+                    GL46.glNamedBufferSubData(quadAllocator.getQuadPoolSsboId(), byteOffset, quads);
+                }
             }
             octreeManager.promoteBrick(key, BrickProvenance.REAL_CACHED, Integer.MAX_VALUE);
             BrickState state = octreeManager.getBrickState(key);
@@ -1557,11 +1559,13 @@ public final class LodSeedGenClient implements ClientModInitializer {
                 caps.OpenGL46, meshShadersSupported, subgroupSupported, config.vramBudgetMb);
 
         long quadBudgetBytes = ((long) config.vramBudgetMb / 2L) * 1024L * 1024L;
+        int maxSlotsByVram = (int) Math.min(ComputeTerrainPipeline.DEFAULT_MAX_RESIDENT_BRICKS,
+                quadBudgetBytes / ((long) UnifiedLodRenderer.MAX_QUADS_PER_BRICK * Long.BYTES));
         quadAllocator = new GpuPagedQuadAllocator(quadBudgetBytes);
         quadAllocator.initGpuBuffers();
 
-        brickPool = new QuantizedBrickPool(ComputeTerrainPipeline.DEFAULT_MAX_RESIDENT_BRICKS);
-        brickMetaTable = new BrickMetaTable(ComputeTerrainPipeline.DEFAULT_MAX_RESIDENT_BRICKS);
+        brickPool = new QuantizedBrickPool(maxSlotsByVram);
+        brickMetaTable = new BrickMetaTable(maxSlotsByVram);
         brickMetaTable.initGpuBuffer();
 
         chunkHandoffMask = new ChunkHandoffMask();

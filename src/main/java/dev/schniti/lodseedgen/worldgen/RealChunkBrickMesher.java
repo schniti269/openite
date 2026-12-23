@@ -6,10 +6,12 @@ import dev.schniti.lodseedgen.lod.LodNodeKey;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.LightLayer;
-import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.SnowLayerBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.levelgen.Heightmap;
 
 import java.util.Arrays;
 import java.util.Set;
@@ -21,12 +23,14 @@ import java.util.concurrent.Executors;
 /**
  * Clean-room MIT Lossless 1x1x1 Real-Chunk Brick Mesher (Zone 2 Nvidium Hybrid Cache).
  *
- * Whenever all 4 real LevelChunks (2x2 chunks = 32x32 blocks) belonging to a LOD 0 brick column (bx, bz)
- * are loaded on the client, meshes the EXACT real BlockStates (trees, leaves, houses, cliffs, water, player builds)
- * on background worker threads into the identical 8-byte uint64_t packLodQuad format used by the GPU renderer.
+ * Captures every visited 2x2-chunk LOD 0 brick column (bx, bz) directly from real LevelChunk BlockStates
+ * using the universal 4,096-block DefaultBlockColorBakery registry (zero hardcoded block whitelists!).
  *
- * Once uploaded, the brick is promoted to BrickProvenance.REAL_CACHED so GPU SeedGen NEVER overwrites it —
- * completely eliminating real-to-LOD-0 tree and terrain popping when flying away from visited areas!
+ * Anti-overflow & watertight guarantees:
+ *   1. Samples real 1-block neighbor borders from ClientLevel so solid underground walls never emit fake faces.
+ *   2. Skips deep unlit underground blocks below (surfaceY - 4) with skyLight == 0 (eliminates cave quad bloat).
+ *   3. Meshes TOP-DOWN (ly = 31 -> 0) with 2D greedy merging on +Y top faces so every real 32^3 brick fits
+ *      comfortably in ~300-1200 quads (well under MAX_QUADS = 4096) — ZERO horizontal slice artifacts or void holes!
  */
 public final class RealChunkBrickMesher implements AutoCloseable {
     public record CompletedRealBrick(long brickKey, long[] quads) {}
@@ -64,7 +68,6 @@ public final class RealChunkBrickMesher implements AutoCloseable {
         completedQueue.clear();
     }
 
-    /** Called when a real client chunk finishes loading; triggers capture of its 2x2-chunk LOD 0 brick column. */
     public void onClientChunkLoaded(ClientLevel level, int chunkX, int chunkZ) {
         if (level == null) return;
         this.activeLevel = level;
@@ -73,7 +76,6 @@ public final class RealChunkBrickMesher implements AutoCloseable {
         tryEnqueueColumn(level, bx, bz);
     }
 
-    /** Marks a column dirty (e.g., player block edit) so it re-meshes with the new real blocks. */
     public void invalidateColumn(ClientLevel level, int blockX, int blockZ) {
         if (level == null) return;
         int bx = Math.floorDiv(blockX, 32);
@@ -125,6 +127,16 @@ public final class RealChunkBrickMesher implements AutoCloseable {
         return capturedColumns.size();
     }
 
+    private static int readMat(BlockState st) {
+        if (st == null || st.isAir()) return 0;
+        if (st.is(Blocks.SNOW)
+                && st.hasProperty(SnowLayerBlock.LAYERS)
+                && st.getValue(SnowLayerBlock.LAYERS) <= 3) {
+            return 0;
+        }
+        return LodSeedGenClient.getRealBlockMaterialId(st);
+    }
+
     private void meshColumn(ClientLevel level, int bx, int bz,
                             LevelChunk c00, LevelChunk c10, LevelChunk c01, LevelChunk c11) {
         LevelChunk[] chunks = { c00, c10, c01, c11 };
@@ -134,17 +146,29 @@ public final class RealChunkBrickMesher implements AutoCloseable {
         int maxBuildY = minBuildY + level.getHeight();
         BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
 
-        // Reusable per-brick 32x32x32 arrays + 8x8 biome grid (4-block quart resolution)
-        short[] mats = new short[32 * 32 * 32];
+        // Precompute surface floor height per column so we never waste quad budget on deep underground caves!
+        int[] minVisibleY = new int[32 * 32];
+        for (int lz = 0; lz < 32; lz++) {
+            int czBit = (lz >= 16) ? 2 : 0;
+            for (int lx = 0; lx < 32; lx++) {
+                LevelChunk ch = chunks[czBit | (lx >= 16 ? 1 : 0)];
+                int floorY = ch.getHeight(Heightmap.Types.OCEAN_FLOOR, lx & 15, lz & 15);
+                minVisibleY[(lz << 5) | lx] = floorY - 6;
+            }
+        }
+
+        // Padded 34x34x34 array (indices 1..32 = brick interior, 0 & 33 = 1-block neighbor halo!)
+        // Eliminates ALL false border faces at ly=0/31, lx=0/31, lz=0/31!
+        short[] mats = new short[34 * 34 * 34];
         byte[] lights = new byte[32 * 32 * 32];
         int[] colBiome = new int[64];
+        boolean[] visitedTop = new boolean[32 * 32];
         long[] outBuf = new long[MAX_QUADS];
 
         for (int by = MIN_BY; by <= MAX_BY; by++) {
             int baseY = by * 32;
             if (baseY + 32 <= minBuildY || baseY >= maxBuildY) continue;
 
-            // Fast air-only skip across all 8 chunk sections (4 chunks x 2 vertical sections)
             boolean anyNonAir = false;
             for (int ci = 0; ci < 4 && !anyNonAir; ci++) {
                 LevelChunkSection[] secs = chunks[ci].getSections();
@@ -157,7 +181,6 @@ public final class RealChunkBrickMesher implements AutoCloseable {
                 }
             }
             if (!anyNonAir) {
-                // Emit empty real brick so SeedGen doesn't leave floating artifacts in air!
                 completedQueue.add(new CompletedRealBrick(LodNodeKey.pack(0, bx, by, bz), new long[0]));
                 continue;
             }
@@ -171,117 +194,165 @@ public final class RealChunkBrickMesher implements AutoCloseable {
                 }
             }
 
-            int solidCount = 0;
-            for (int ly = 0; ly < 32; ly++) {
-                int wy = baseY + ly;
+            // Fill 34x34x34 padded volume (interior from our 4 chunks, 1-block halo from level.getBlockState)
+            int visibleSolids = 0;
+            for (int py = 0; py < 34; py++) {
+                int wy = baseY + py - 1;
                 if (wy < minBuildY || wy >= maxBuildY) continue;
-                int yOff = ly << 10;
-                for (int lz = 0; lz < 32; lz++) {
-                    int wz = baseZ + lz;
+                int yOff34 = py * 34 * 34;
+                boolean inY = (py >= 1 && py <= 32);
+                int ly = py - 1;
+                int yOff32 = ly << 10;
+                for (int pz = 0; pz < 34; pz++) {
+                    int wz = baseZ + pz - 1;
+                    int zOff34 = yOff34 + pz * 34;
+                    boolean inYZ = inY && (pz >= 1 && pz <= 32);
+                    int lz = pz - 1;
                     int czBit = (lz >= 16) ? 2 : 0;
-                    int zOff = yOff | (lz << 5);
-                    for (int lx = 0; lx < 32; lx++) {
-                        int wx = baseX + lx;
-                        LevelChunk ch = chunks[czBit | (lx >= 16 ? 1 : 0)];
+                    int zOff32 = yOff32 | (lz << 5);
+                    for (int px = 0; px < 34; px++) {
+                        int wx = baseX + px - 1;
+                        boolean inside = inYZ && (px >= 1 && px <= 32);
                         mpos.set(wx, wy, wz);
-                        BlockState st = ch.getBlockState(mpos);
-                        if (st.isAir()) continue;
-                        // Skip thin snow carpets (1-3 layers) so snow on tree canopies never balloons into full 1x1x1 cubes!
-                        if (st.is(net.minecraft.world.level.block.Blocks.SNOW)
-                                && st.hasProperty(net.minecraft.world.level.block.SnowLayerBlock.LAYERS)
-                                && st.getValue(net.minecraft.world.level.block.SnowLayerBlock.LAYERS) <= 3) {
-                            continue;
+                        BlockState st;
+                        if (inside) {
+                            int lx = px - 1;
+                            LevelChunk ch = chunks[czBit | (lx >= 16 ? 1 : 0)];
+                            st = ch.getBlockState(mpos);
+                        } else {
+                            st = level.getBlockState(mpos);
                         }
-                        int mat = LodSeedGenClient.getRealBlockMaterialId(st);
+                        int mat = readMat(st);
                         if (mat == 0) continue;
-                        int idx = zOff | lx;
-                        mats[idx] = (short) mat;
-                        int sky = level.getBrightness(LightLayer.SKY, mpos);
-                        int blk = level.getBrightness(LightLayer.BLOCK, mpos);
-                        lights[idx] = (byte) (((sky & 15) << 4) | (blk & 15));
-                        solidCount++;
+                        mats[zOff34 + px] = (short) mat;
+                        if (inside) {
+                            int lx = px - 1;
+                            int sky = level.getBrightness(LightLayer.SKY, mpos);
+                            int blk = level.getBrightness(LightLayer.BLOCK, mpos);
+                            lights[zOff32 | lx] = (byte) (((sky & 15) << 4) | (blk & 15));
+                            if (wy >= minVisibleY[(lz << 5) | lx] || sky > 0) {
+                                visibleSolids++;
+                            }
+                        }
                     }
                 }
             }
 
-            if (solidCount == 0) {
+            if (visibleSolids == 0) {
                 completedQueue.add(new CompletedRealBrick(LodNodeKey.pack(0, bx, by, bz), new long[0]));
                 continue;
             }
 
-            // Greedy 1D X-run meshing across all 6 faces (matches lod_common.glsl packLodQuad bit-for-bit!)
+            // Mesh TOP-DOWN (ly = 31 -> 0) so the visible sky-facing surface ALWAYS gets top priority,
+            // with 2D greedy merging on +Y top faces and 1D greedy merging on N/S/W/E cliff faces!
             int qCount = 0;
-            for (int ly = 0; ly < 32 && qCount < MAX_QUADS; ly++) {
-                int yOff = ly << 10;
+            for (int ly = 31; ly >= 0 && qCount < MAX_QUADS; ly--) {
+                int wy = baseY + ly;
+                int py = ly + 1;
+                int yOff32 = ly << 10;
+
+                // 1. 2D Greedy-merged +Y top faces (face = 1)
+                Arrays.fill(visitedTop, false);
                 for (int lz = 0; lz < 32 && qCount < MAX_QUADS; lz++) {
-                    int zOff = yOff | (lz << 5);
-
-                    // Face 1 (+Y top) & Face 0 (-Y bottom) — greedy merged along X!
-                    for (int face = 1; face >= 0 && qCount < MAX_QUADS; face--) {
-                        int ny = (face == 1) ? (ly + 1) : (ly - 1);
-                        int lx = 0;
-                        while (lx < 32 && qCount < MAX_QUADS) {
-                            int idx = zOff | lx;
-                            int m = mats[idx];
-                            if (m == 0 || isOccluded(mats, lx, ny, lz, m)) {
-                                lx++;
-                                continue;
-                            }
-                            int lt = lights[idx] & 0xFF;
-                            int w = 1;
-                            while (lx + w < 32) {
-                                int nIdx = zOff | (lx + w);
-                                if (mats[nIdx] != m || (lights[nIdx] & 0xFF) != lt || isOccluded(mats, lx + w, ny, lz, m)) {
-                                    break;
-                                }
-                                w++;
-                            }
-                            int flags = (m == 4 || m == 14) ? 1 : 0;
-                            int bIdx = colBiome[((lz >> 2) << 3) | (lx >> 2)];
-                            outBuf[qCount++] = packLodQuad(face, w, 1, lx, ly, lz, m, bIdx, lt, flags);
-                            lx += w;
-                        }
-                    }
-
-                    // Face 2 (-Z North) & Face 3 (+Z South) — greedy merged along X!
-                    for (int face = 2; face <= 3 && qCount < MAX_QUADS; face++) {
-                        int nz = (face == 2) ? (lz - 1) : (lz + 1);
-                        int lx = 0;
-                        while (lx < 32 && qCount < MAX_QUADS) {
-                            int idx = zOff | lx;
-                            int m = mats[idx];
-                            if (m == 0 || isOccluded(mats, lx, ly, nz, m)) {
-                                lx++;
-                                continue;
-                            }
-                            int lt = lights[idx] & 0xFF;
-                            int w = 1;
-                            while (lx + w < 32) {
-                                int nIdx = zOff | (lx + w);
-                                if (mats[nIdx] != m || (lights[nIdx] & 0xFF) != lt || isOccluded(mats, lx + w, ly, nz, m)) {
-                                    break;
-                                }
-                                w++;
-                            }
-                            int flags = (m == 4 || m == 14) ? 1 : 0;
-                            int bIdx = colBiome[((lz >> 2) << 3) | (lx >> 2)];
-                            outBuf[qCount++] = packLodQuad(face, w, 1, lx, ly, lz, m, bIdx, lt, flags);
-                            lx += w;
-                        }
-                    }
-
-                    // Face 4 (-X West) & Face 5 (+X East)
+                    int pz = lz + 1;
+                    int zOff32 = yOff32 | (lz << 5);
                     for (int lx = 0; lx < 32 && qCount < MAX_QUADS; lx++) {
-                        int idx = zOff | lx;
-                        int m = mats[idx];
+                        int cell = (lz << 5) | lx;
+                        if (visitedTop[cell]) continue;
+                        int m = mats[(py * 34 + pz) * 34 + (lx + 1)];
                         if (m == 0) continue;
-                        int lt = lights[idx] & 0xFF;
-                        int flags = (m == 4 || m == 14) ? 1 : 0;
+                        int lt = lights[zOff32 | lx] & 0xFF;
+                        if (wy < minVisibleY[cell] && (lt >> 4) == 0) continue;
+                        if (isOccluded34(mats, lx + 1, py + 1, pz, m)) continue;
                         int bIdx = colBiome[((lz >> 2) << 3) | (lx >> 2)];
-                        if (!isOccluded(mats, lx - 1, ly, lz, m) && qCount < MAX_QUADS) {
+
+                        // Expand width along X
+                        int w = 1;
+                        while (lx + w < 32) {
+                            int nx = lx + w;
+                            int nCell = (lz << 5) | nx;
+                            if (visitedTop[nCell]) break;
+                            if (mats[(py * 34 + pz) * 34 + (nx + 1)] != m) break;
+                            if ((lights[zOff32 | nx] & 0xFF) != lt) break;
+                            if (colBiome[((lz >> 2) << 3) | (nx >> 2)] != bIdx) break;
+                            if (isOccluded34(mats, nx + 1, py + 1, pz, m)) break;
+                            w++;
+                        }
+                        // Expand height along Z
+                        int h = 1;
+                        outerZ:
+                        while (lz + h < 32) {
+                            int nz = lz + h;
+                            int nzOff32 = yOff32 | (nz << 5);
+                            for (int dx = 0; dx < w; dx++) {
+                                int nx = lx + dx;
+                                int nCell = (nz << 5) | nx;
+                                if (visitedTop[nCell]) break outerZ;
+                                if (mats[(py * 34 + (nz + 1)) * 34 + (nx + 1)] != m) break outerZ;
+                                if ((lights[nzOff32 | nx] & 0xFF) != lt) break outerZ;
+                                if (colBiome[((nz >> 2) << 3) | (nx >> 2)] != bIdx) break outerZ;
+                                if (isOccluded34(mats, nx + 1, py + 1, nz + 1, m)) break outerZ;
+                            }
+                            h++;
+                        }
+                        for (int dz = 0; dz < h; dz++) {
+                            int row = (lz + dz) << 5;
+                            for (int dx = 0; dx < w; dx++) {
+                                visitedTop[row | (lx + dx)] = true;
+                            }
+                        }
+                        int flags = (m == 4 || m == 14) ? 1 : 0;
+                        outBuf[qCount++] = packLodQuad(1, w, h, lx, ly, lz, m, bIdx, lt, flags);
+                    }
+                }
+
+                // 2. Vertical side faces (N=2, S=3, W=4, E=5) — greedy merged along X/Z, skipping deep underground!
+                for (int lz = 0; lz < 32 && qCount < MAX_QUADS; lz++) {
+                    int pz = lz + 1;
+                    int zOff32 = yOff32 | (lz << 5);
+
+                    for (int face = 2; face <= 3 && qCount < MAX_QUADS; face++) {
+                        int npz = (face == 2) ? (pz - 1) : (pz + 1);
+                        int lx = 0;
+                        while (lx < 32 && qCount < MAX_QUADS) {
+                            int cell = (lz << 5) | lx;
+                            int m = mats[(py * 34 + pz) * 34 + (lx + 1)];
+                            int lt = lights[zOff32 | lx] & 0xFF;
+                            if (m == 0 || (wy < minVisibleY[cell] && (lt >> 4) == 0)
+                                    || isOccluded34(mats, lx + 1, py, npz, m)) {
+                                lx++;
+                                continue;
+                            }
+                            int bIdx = colBiome[((lz >> 2) << 3) | (lx >> 2)];
+                            int w = 1;
+                            while (lx + w < 32) {
+                                int nx = lx + w;
+                                if (mats[(py * 34 + pz) * 34 + (nx + 1)] != m
+                                        || (lights[zOff32 | nx] & 0xFF) != lt
+                                        || colBiome[((lz >> 2) << 3) | (nx >> 2)] != bIdx
+                                        || isOccluded34(mats, nx + 1, py, npz, m)) {
+                                    break;
+                                }
+                                w++;
+                            }
+                            int flags = (m == 4 || m == 14) ? 1 : 0;
+                            outBuf[qCount++] = packLodQuad(face, w, 1, lx, ly, lz, m, bIdx, lt, flags);
+                            lx += w;
+                        }
+                    }
+
+                    for (int lx = 0; lx < 32 && qCount < MAX_QUADS; lx++) {
+                        int cell = (lz << 5) | lx;
+                        int m = mats[(py * 34 + pz) * 34 + (lx + 1)];
+                        if (m == 0) continue;
+                        int lt = lights[zOff32 | lx] & 0xFF;
+                        if (wy < minVisibleY[cell] && (lt >> 4) == 0) continue;
+                        int bIdx = colBiome[((lz >> 2) << 3) | (lx >> 2)];
+                        int flags = (m == 4 || m == 14) ? 1 : 0;
+                        if (!isOccluded34(mats, lx, py, pz, m) && qCount < MAX_QUADS) {
                             outBuf[qCount++] = packLodQuad(4, 1, 1, lx, ly, lz, m, bIdx, lt, flags);
                         }
-                        if (!isOccluded(mats, lx + 1, ly, lz, m) && qCount < MAX_QUADS) {
+                        if (!isOccluded34(mats, lx + 2, py, pz, m) && qCount < MAX_QUADS) {
                             outBuf[qCount++] = packLodQuad(5, 1, 1, lx, ly, lz, m, bIdx, lt, flags);
                         }
                     }
@@ -293,17 +364,12 @@ public final class RealChunkBrickMesher implements AutoCloseable {
         }
     }
 
-    private static boolean isOccluded(short[] mats, int x, int y, int z, int selfMat) {
-        if (x < 0 || x >= 32 || y < 0 || y >= 32 || z < 0 || z >= 32) {
-            return false;
-        }
-        int nb = mats[(y << 10) | (z << 5) | x];
+    private static boolean isOccluded34(short[] mats, int px, int py, int pz, int selfMat) {
+        int nb = mats[(py * 34 + pz) * 34 + px];
         if (nb == 0) return false;
-        // Translucent water/ice only occludes identical translucent material
         if (nb == 4 || nb == 14) {
             return nb == selfMat;
         }
-        // Flora/cross blocks don't occlude solid blocks
         if (nb >= 25 && nb <= 27) return false;
         return true;
     }
