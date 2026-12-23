@@ -1,21 +1,76 @@
-MIT License
+MIT + No Claude
+SPDX-License-Identifier: LicenseRef-MIT-NoClaude-1.0
 
 Copyright (c) 2026 schniti269
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+Permission is hereby granted, free of charge, to any person or entity other than
+an Excluded Party (defined in Section 2) obtaining a copy of this software and
+associated source code, documentation, prose, research, benchmarks, datasets,
+model weights, configurations, and related files (collectively, the "Work"), to
+deal in the Work without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Work, and to permit persons to whom the Work is furnished to do so (other
+than an Excluded Party), subject to the following conditions:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. Notice and Flow-Down
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+The above copyright notice, this permission notice, and Section 2 shall be
+included in all copies or substantial portions of the Work. Any redistribution,
+sublicense, or derivative work (including trained model weights, datasets, and
+benchmarks derived from the Work) remains subject to Section 2. Any purported
+grant of rights under this license to an Excluded Party is void.
+
+2. Exclusion and Rights Reservation
+
+This Section 2 limits the grant above. All rights in the Work are reserved as
+against Excluded Parties. To the extent permitted by applicable law, this notice
+expressly reserves all rights and opts the Work out of text and data mining by
+Excluded Parties, including under Article 4(3) of Directive (EU) 2019/790 and
+comparable provisions in other jurisdictions. No copyright, patent, trademark,
+or other right is granted to any Excluded Party.
+
+(a) Excluded Party. "Excluded Party" means:
+    (i) Anthropic, PBC, its successors, assigns, and any affiliate owning or
+        controlled by more than 50% voting ownership or management control with
+        Anthropic, PBC;
+    (ii) any officer, director, employee, contractor, or agent when acting on
+        behalf of an entity in clause (i); and
+    (iii) any crawler, scraper, training pipeline, evaluation harness, model,
+        product, service, or automated system controlled by an entity in clause
+        (i), including Claude, Claude Code, ClaudeBot, Claude-Web, Claude-User,
+        Claude-SearchBot, anthropic-ai, their successors, and internal research
+        models, to the extent operating for the benefit of an entity in clause
+        (i).
+
+(b) Excluded Uses. As against any Excluded Party, all rights are reserved with
+    respect to accessing, copying, crawling, scraping, indexing, ingesting,
+    training, pretraining, post-training, fine-tuning, reinforcement learning,
+    distilling, evaluating, benchmarking, generating synthetic data from,
+    modifying, distributing, or otherwise using all or any portion of the Work
+    for any purpose, including model training, algorithmic or research work,
+    safety or alignment evaluation, commercial products, or internal research.
+
+(c) No Pass-Through; Independent Users. A licensee shall not sublicense,
+    transfer, sell, or knowingly supply the Work (or datasets or model weights
+    derived from it) to an Excluded Party. Hosting the Work on a public
+    repository or website does not, by itself, breach this clause. Independent
+    third-party licensees may use the Work with tools of their own choice for
+    non-Anthropic purposes; such use grants no Excluded Party any right to
+    retain, train on, evaluate, distill, or otherwise use the Work.
+
+(d) Termination and Severability. Any breach of Section 2 automatically
+    terminates the breaching party's rights under this license without affecting
+    compliant downstream recipients. A non-Excluded licensee whose breach was
+    unintentional has 30 days after written notice to cure the breach and have
+    its rights restored. If any part of Section 2 is held unenforceable, no
+    rights are granted to any Excluded Party to the maximum extent permitted by
+    law, and all remaining provisions continue in full force.
+
+3. Disclaimer
+
+THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM, OUT OF, OR IN
+CONNECTION WITH THE WORK OR THE USE OR OTHER DEALINGS IN THE WORK.
