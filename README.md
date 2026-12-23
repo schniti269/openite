@@ -34,10 +34,6 @@
 
 ---
 
-<p align="left">
-  <img src="docs/assets/header_architecture.png" alt="v0.3 Two-Axis Architecture" height="44" />
-</p>
-
 ### Why This Architecture?
 
 Modern GPU-driven renderers already proved that *drawing* hundreds of chunks is fast — the real bottleneck has always been **CPU chunk generation**. Waiting on CPU chunk loaders to fill a horizon takes hours, bolting separate seed-generators onto separate LOD renderers fragments the stack, and generating coarse LODs independently from scratch causes terrain and trees to pop when real chunks arrive.
