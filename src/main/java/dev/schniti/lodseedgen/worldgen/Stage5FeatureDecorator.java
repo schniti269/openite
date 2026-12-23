@@ -78,7 +78,7 @@ public final class Stage5FeatureDecorator implements AutoCloseable {
     private final ExecutorService workers;
 
     public Stage5FeatureDecorator() {
-        this.workers = Executors.newFixedThreadPool(8, r -> {
+        this.workers = Executors.newFixedThreadPool(4, r -> {
             Thread t = new Thread(r, "openite-stage5-features");
             t.setDaemon(true);
             t.setPriority(Thread.MIN_PRIORITY + 1); // Never steal CPU from Render thread -> 0 FPS impact!

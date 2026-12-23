@@ -727,8 +727,9 @@ public final class LodSeedGenClient implements ClientModInitializer {
                 int pbx = Math.floorDiv((int) Math.floor(mc.player.getX()), 32);
                 int pbz = Math.floorDiv((int) Math.floor(mc.player.getZ()), 32);
                 int rMinB = Math.max(1, config.rSimChunks / 2);
-                int rMaxB = 64; // 128 chunks radius (2,048 blocks!) for Stage 5 exact CPU FEATURES (0 FPS impact on 8 low-prio threads)
-                int maxPerFrame = 10; // Fast spiral pre-warm on world join
+                int rMaxB = Math.max(rMinB + 2, Math.min(config.rFullChunks / 2, 32)); // 64c exact Stage-5 trees (fits cleanly in RAM+VRAM with zero eviction thrash!)
+                boolean vramHeadroomOk = quadAllocator.getAllocatedBytes() < (quadAllocator.getCapacityBytes() * 85L) / 100L;
+                int maxPerFrame = vramHeadroomOk ? 2 : 0; // Gentle background pacing -> zero FPS impact
                 int scheduled = 0;
                 for (int r = rMinB; r <= rMaxB && scheduled < maxPerFrame; r++) {
                     for (int dz = -r; dz <= r && scheduled < maxPerFrame; dz++) {
@@ -752,7 +753,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
         }
 
         long nowMs = System.currentTimeMillis();
-        for (int i = 0; i < 12; i++) {
+        for (int i = 0; i < 2; i++) {
             var dec = stage5Decorator.pollCompleted();
             if (dec == null) break;
             long key = dec.brickKey();

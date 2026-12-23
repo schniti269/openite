@@ -13,6 +13,9 @@ base {
 loom {
     runs {
         client {
+            vmArg "-Xmx6G"
+            vmArg "-Xms2G"
+            vmArg "-XX:+UseZGC"
             if (project.hasProperty("quickPlayWorld")) {
                 programArgs "--quickPlaySingleplayer", project.property("quickPlayWorld").toString()
                 if (project.hasProperty("geoBench")) {
