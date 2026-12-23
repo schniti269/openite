@@ -726,10 +726,11 @@ public final class LodSeedGenClient implements ClientModInitializer {
                 int pbz = Math.floorDiv((int) Math.floor(mc.player.getZ()), 32);
                 int rMinB = Math.max(1, config.rSimChunks / 2);
                 int rMaxB = 64; // 128 chunks radius (2,048 blocks!) for Stage 5 exact CPU FEATURES (0 FPS impact on 8 low-prio threads)
+                int maxPerFrame = 10; // Fast spiral pre-warm on world join
                 int scheduled = 0;
-                for (int r = rMinB; r <= rMaxB && scheduled < 6; r++) {
-                    for (int dz = -r; dz <= r && scheduled < 6; dz++) {
-                        for (int dx = -r; dx <= r && scheduled < 6; dx++) {
+                for (int r = rMinB; r <= rMaxB && scheduled < maxPerFrame; r++) {
+                    for (int dz = -r; dz <= r && scheduled < maxPerFrame; dz++) {
+                        for (int dx = -r; dx <= r && scheduled < maxPerFrame; dx++) {
                             if (Math.max(Math.abs(dx), Math.abs(dz)) != r) continue;
                             int bx = pbx + dx;
                             int bz = pbz + dz;

@@ -126,18 +126,19 @@ void main() {
 
         uint cur = readVoxel(p.x, p.y, p.z, bFlags);
         uint curMat = cur & 0xFFFFu;
+        uint curSkyLight = (cur >> 20u) & 0xFu;
+        bool isUnderground = (curSkyLight == 0u);
         bool exposed = false;
         if (curMat != 0u) {
             if (isOuterBorder) {
-                // Skip underground/solid-tile borders at top of brick so no dark gray stone rim ever leaks!
-                bool skipBorder = (p.y == int(BRICK_DIM) - 1 && (curMat == 1u || curMat == 9u || curMat == 10u));
-                if (!skipBorder) {
+                // Skip underground brick-boundary walls for ALL dynamic block IDs -> zero vertical border slivers!
+                if (!isUnderground) {
                     uint above = readVoxel(p.x, p.y + 1, p.z, bFlags);
                     exposed = !isSolidOrOpaque(above);
                 }
             } else {
-                bool skipTopStone = (face == 1u && sliceIdx == BRICK_DIM - 1u && (curMat == 1u || curMat == 9u || curMat == 10u));
-                if (!skipTopStone) {
+                bool skipTopUnderground = (face == 1u && sliceIdx == BRICK_DIM - 1u && isUnderground);
+                if (!skipTopUnderground) {
                     uint nb = readVoxel(p.x + nOffset.x, p.y + nOffset.y, p.z + nOffset.z, bFlags);
                     uint nbMat = nb & 0xFFFFu;
                     exposed = isTranslucentMat(curMat) ? (nbMat == 0u) : !isSolidOrOpaque(nb);
