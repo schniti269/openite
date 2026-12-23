@@ -1,8 +1,13 @@
 <p align="center">
-  <img src="docs/assets/hero_banner.png" alt="Openite — 15,000,000+ Chunks/Sec OpenGL 4.6 GPU LOD Engine" width="100%" />
+  <img width="1493" height="640" alt="image" src="https://github.com/user-attachments/assets/c38f82e8-53b3-4f12-bccd-054b98dcebc9" />
+
+
 </p>
 
+
 <p align="center">
+  <img width="2816" height="352" alt="image" src="https://github.com/user-attachments/assets/c4a55bd0-ad77-48bf-9e37-bf34dd955a5e" />
+
   <strong>15,000,000+ Chunks/Sec · 1,048,576-Block Horizons · 170+ FPS · Pure OpenGL 4.6 · Open Source</strong>
 </p>
 
@@ -76,3 +81,8 @@ cd openite
 ## License & Credits
 
 See [`LICENSE`](LICENSE). Openite is written completely clean-room from scratch. Architectural concepts were informed by the open Minecraft rendering community, including Nvidium, Voxy, Sodium, Iris, and SeedLOD.
+
+
+
+<img width="1024" height="1024" alt="image" src="https://github.com/user-attachments/assets/294649d3-48ba-4337-ad7f-98ba1876bc1a" />
+Openite icon
