@@ -1073,8 +1073,32 @@ public final class LodSeedGenClient implements ClientModInitializer {
                 if (brickMetaTable != null) brickMetaTable.resetCount();
                 octreeManager.setForceLod(semStepIdx);
                 if (hiZCullingPipeline != null) hiZCullingPipeline.setForceLod(semStepIdx);
+                // v0.3 Stage 5: Trigger async 4 KB 2D GPU readback -> real CPU FEATURES for the clinical patch at LOD 0!
+                if (semStepIdx == 0 && stage5Decorator != null && stage5Decorator.isReady()
+                        && client.getSingleplayerServer() != null && client.level != null
+                        && gpuNoiseExtractor != null && gpuBiomeExtractor != null) {
+                    stage5Decorator.clear();
+                    var sl = client.getSingleplayerServer().getLevel(client.level.dimension());
+                    if (sl != null) {
+                        int minBx = Math.floorDiv(patch.minX(), 32);
+                        int maxBx = Math.floorDiv(patch.maxX() - 1, 32);
+                        int minBz = Math.floorDiv(patch.minZ(), 32);
+                        int maxBz = Math.floorDiv(patch.maxZ() - 1, 32);
+                        for (int bz = minBz; bz <= maxBz; bz++) {
+                            for (int bx = minBx; bx <= maxBx; bx++) {
+                                stage5Decorator.scheduleColumnReadback(
+                                        sl, bx, bz,
+                                        gpuNoiseExtractor.getNoiseSsboId(),
+                                        gpuBiomeExtractor.getBiomeSsboId(),
+                                        gpuBiomeExtractor.getLiveBiomeIndex(),
+                                        activeWorldSeed);
+                            }
+                        }
+                    }
+                }
             }
-            if (((elapsed >= 10 && octreeManager.getPendingCount() == 0) || elapsed >= 60) && pendingScreenshotName == null) {
+            int minWaitTicks = (semStepIdx == 0) ? 25 : 10;
+            if (((elapsed >= minWaitTicks && octreeManager.getPendingCount() == 0) || elapsed >= 65) && pendingScreenshotName == null) {
                 if (semStepIdx == 0 && semModeIdx == 0) {
                     int bMatch = 0;
                     StringBuilder sb = new StringBuilder();

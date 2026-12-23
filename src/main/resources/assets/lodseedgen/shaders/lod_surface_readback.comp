@@ -149,16 +149,16 @@ float lodBlendedNoise(int minCh, int maxCh, int mainCh, vec3 pos, float xzM, flo
 
 // //CUSTOM_DENSITY_FUNCTION
 
-uint lookupBiomeIdx2D(float t, float h, float c, float e, float w) {
+uint lookupBiomeIdx2D(float tp, float hm, float ct, float er, float wd) {
     if (biomeHeader.x == 0u) return 0u;
-    int ti = clamp(int(floor((t + 1.0) * 5.0)), 0, 9);
-    int hi = clamp(int(floor((h + 1.0) * 5.0)), 0, 9);
-    int ci = clamp(int(floor((c + 1.2) * 10.0)), 0, 23);
-    int ei = clamp(int(floor((e + 1.0) * 4.0)), 0, 7);
-    int wi = clamp(int(floor((w + 1.0) * 4.0)), 0, 7);
-    int idx = (((ti * 10 + hi) * 24 + ci) * 8 + ei) * 8 + wi;
-    uint word = biomeClimateLut[idx >> 2];
-    return (word >> ((idx & 3) * 8)) & 0xFFu;
+    uint it = uint(clamp(int(floor((tp + 0.95) * (10.0 / 1.90))), 0, 9));
+    uint ih = uint(clamp(int(floor((hm + 0.95) * (10.0 / 1.90))), 0, 9));
+    uint ic = uint(clamp(int(floor((ct + 0.75) * (24.0 / 1.75))), 0, 23));
+    uint ie = uint(clamp(int(floor((er + 0.95) * (8.0  / 1.90))), 0, 7));
+    uint iw = uint(clamp(int(floor((wd + 0.95) * (8.0  / 1.90))), 0, 7));
+    uint idx = (((iw * 8u + ie) * 24u + ic) * 10u + ih) * 10u + it;
+    uint word = biomeClimateLut[idx >> 2u];
+    return (word >> ((idx & 3u) * 8u)) & 255u;
 }
 
 void main() {
@@ -211,9 +211,9 @@ void main() {
 #endif
 
     int hInt = clamp(int(floor(sy)) + 128, 0, 1023);
-    uint packed = (uint(hInt) & 0x3FFu)
-                | ((biomeId & 0xFFu) << 10u)
-                | ((surfMat & 0xFFFu) << 18u);
+    uint packedVal = (uint(hInt) & 0x3FFu)
+                   | ((biomeId & 0xFFu) << 10u)
+                   | ((surfMat & 0xFFFu) << 18u);
     uint outIdx = uint(uReadbackSlot) * 1024u + (gz * 32u + gx);
-    surfaceOut[outIdx] = packed;
+    surfaceOut[outIdx] = packedVal;
 }

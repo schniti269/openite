@@ -230,9 +230,10 @@ public final class Stage5FeatureDecorator implements AutoCloseable {
 
             var gen = job.level.getChunkSource().getGenerator();
             int vegStep = GenerationStep.Decoration.VEGETAL_DECORATION.ordinal();
+            int topStep = GenerationStep.Decoration.TOP_LAYER_MODIFICATION.ordinal();
             WorldgenRandom random = new WorldgenRandom(new XoroshiroRandomSource(0L));
 
-            // Run real VEGETAL_DECORATION PlacedFeatures for the 4 chunks (2x2) inside this 32x32 brick
+            // Run real VEGETAL_DECORATION + TOP_LAYER_MODIFICATION (FreezeTopLayer snow!) for the 4 chunks in this brick
             for (int czOff = 0; czOff < 2; czOff++) {
                 for (int cxOff = 0; cxOff < 2; cxOff++) {
                     int cx = (job.bx << 1) + cxOff;
@@ -243,18 +244,20 @@ public final class Stage5FeatureDecorator implements AutoCloseable {
                     if (biomeHolder == null) continue;
 
                     List<HolderSet<PlacedFeature>> steps = biomeHolder.value().getGenerationSettings().features();
-                    if (vegStep >= steps.size()) continue;
-
                     long decSeed = random.setDecorationSeed(job.worldSeed, cx << 4, cz << 4);
                     BlockPos chunkOrigin = new BlockPos(cx << 4, job.level.getMinY(), cz << 4);
-                    HolderSet<PlacedFeature> vegFeatures = steps.get(vegStep);
-                    int fIdx = 0;
-                    for (Holder<PlacedFeature> pf : vegFeatures) {
-                        random.setFeatureSeed(decSeed, fIdx++, vegStep);
-                        try {
-                            pf.value().placeWithBiomeCheck(virtualLevel, gen, random, chunkOrigin);
-                        } catch (Throwable ignored) {
-                            // Per-feature isolation: incompatible modded decorators never abort other features
+
+                    for (int stepIdx : new int[]{vegStep, topStep}) {
+                        if (stepIdx >= steps.size()) continue;
+                        HolderSet<PlacedFeature> features = steps.get(stepIdx);
+                        int fIdx = 0;
+                        for (Holder<PlacedFeature> pf : features) {
+                            random.setFeatureSeed(decSeed, fIdx++, stepIdx);
+                            try {
+                                pf.value().placeWithBiomeCheck(virtualLevel, gen, random, chunkOrigin);
+                            } catch (Throwable ignored) {
+                                // Per-feature isolation: incompatible modded decorators never abort other features
+                            }
                         }
                     }
                 }
@@ -293,7 +296,8 @@ public final class Stage5FeatureDecorator implements AutoCloseable {
                                 light = 0xE0;
                             }
                             if (mat > 0) {
-                                vox[(ly << 10) | (lz << 5) | lx] = (mat & 0xFFF) | ((light & 0xFF) << 12) | (bId << 20);
+                                // Exact lod_mesher.comp 32-bit voxel format: bits 0..15=matId, 16..23=light, 24..31=biomeId
+                                vox[(ly << 10) | (lz << 5) | lx] = (mat & 0xFFFF) | ((light & 0xFF) << 16) | ((bId & 0xFF) << 24);
                                 any = true;
                             }
                         }
@@ -303,6 +307,11 @@ public final class Stage5FeatureDecorator implements AutoCloseable {
                     completedQueue.add(new DecoratedBrick(LodNodeKey.pack(0, job.bx, by, job.bz), vox));
                     totalDecoratedBricks.incrementAndGet();
                 }
+            }
+            if (placedFeatures.size() > 0 && totalDecoratedBricks.get() <= 64) {
+                LodSeedGenClient.LOGGER.info(
+                        "Stage-5 CPU FEATURES on 4KB GPU surface col ({},{}): placed {} exact real blocks (trees/flora/snow)!",
+                        job.bx, job.bz, placedFeatures.size());
             }
         } catch (Throwable ignored) {}
     }

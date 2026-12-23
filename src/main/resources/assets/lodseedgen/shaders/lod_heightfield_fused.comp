@@ -544,7 +544,9 @@ void main() {
         int cellZ = int(floor(float(worldZBase) / float(cellWorldSz)));
         int cellZOrigin = cellZ * cellWorldSz;
         int zInCell = (worldZBase - cellZOrigin) / uVoxelStep;
-        if (zInCell == (tStep >> 1)) {
+        // Far-horizon GPU tree impostors ONLY for coarse LOD >= 1 (uVoxelStep >= 2) beyond R_ram!
+        // Zone 2 (uVoxelStep == 1) uses ZERO random filler trees — populated exclusively by Stage 5 real CPU FEATURES!
+        if (uVoxelStep >= 2 && zInCell == (tStep >> 1)) {
             int worldXStart = uBrickOrigin.x;
             int firstCellX = int(floor(float(worldXStart) / float(cellWorldSz)));
             int lastCellX  = int(floor(float(worldXStart + 31 * uVoxelStep) / float(cellWorldSz)));

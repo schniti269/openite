@@ -17,12 +17,12 @@ layout(std430, binding = 0) buffer VoxelBuffer {
 uniform int uChildSlots[8];
 uniform int uParentSlot;
 
-uint voxelMat(uint v)   { return v & 0xFFFu; }
-uint voxelLight(uint v) { return (v >> 12u) & 0xFFu; }
-uint voxelBiome(uint v) { return (v >> 20u) & 0xFFu; }
+uint voxelMat(uint v)   { return v & 0xFFFFu; }
+uint voxelLight(uint v) { return (v >> 16u) & 0xFFu; }
+uint voxelBiome(uint v) { return (v >> 24u) & 0xFFu; }
 
 uint packVoxel(uint matId, uint light, uint biomeId) {
-    return (matId & 0xFFFu) | ((light & 0xFFu) << 12u) | ((biomeId & 0xFFu) << 20u);
+    return (matId & 0xFFFFu) | ((light & 0xFFu) << 16u) | ((biomeId & 0xFFu) << 24u);
 }
 
 // Priority: solid/leaf/structure blocks (3) > water/translucent (1) > air (0)

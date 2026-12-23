@@ -105,8 +105,19 @@ public final class ShaderCompiler {
         GL46.glCompileShader(shader);
         if (GL46.glGetShaderi(shader, GL46.GL_COMPILE_STATUS) == GL46.GL_FALSE) {
             String log = GL46.glGetShaderInfoLog(shader);
+            StringBuilder ctx = new StringBuilder();
+            try {
+                java.util.regex.Matcher m = java.util.regex.Pattern.compile("0\\((\\d+)\\)").matcher(log);
+                String[] lines = source.split("\n", -1);
+                if (m.find()) {
+                    int errLine = Integer.parseInt(m.group(1));
+                    for (int ln = Math.max(1, errLine - 3); ln <= Math.min(lines.length, errLine + 3); ln++) {
+                        ctx.append("\n  L").append(ln).append(": ").append(lines[ln - 1]);
+                    }
+                }
+            } catch (Throwable ignored) {}
             GL46.glDeleteShader(shader);
-            throw new IllegalStateException("GLSL compile failed for " + label + ":\n" + log);
+            throw new IllegalStateException("GLSL compile failed for " + label + ":\n" + log + ctx);
         }
         return shader;
     }

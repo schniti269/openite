@@ -410,7 +410,8 @@ public final class RealChunkBrickMesher implements AutoCloseable {
                         if (m == 0) continue;
                         int lt = lights[zOff32 | lx] & 0xFF;
                         int bIdx = colBiome[((lz >> 2) << 3) | (lx >> 2)] & 0xFF;
-                        packedVoxels32k[zOff32 | lx] = (m & 0xFFF) | ((lt & 0xFF) << 12) | ((bIdx & 0xFF) << 20);
+                        // Exact lod_mesher.comp 32-bit voxel format: bits 0..15=matId, 16..23=light, 24..31=biomeId
+                        packedVoxels32k[zOff32 | lx] = (m & 0xFFFF) | ((lt & 0xFF) << 16) | ((bIdx & 0xFF) << 24);
                     }
                 }
             }
