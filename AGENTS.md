@@ -1,4 +1,4 @@
-# AGENTS.md — Autonomous Engineering Contract for `nvidium-lod-seedgen` (v0.3 Paradigm)
+# AGENTS.md — Autonomous Engineering Contract for **Openite** (`schniti269/openite`, v0.3 Paradigm)
 
 Read `docs/ARCHITECTURE.md` and `docs/ARCHITECTURE_V2.md` before writing any code.
 

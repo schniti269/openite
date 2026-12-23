@@ -2,9 +2,13 @@
   "schemaVersion": 1,
   "id": "lodseedgen",
   "version": "${version}",
-  "name": "Nvidium-Style LOD SeedGen",
-  "description": "Unified GPU-driven Nvidium-style LOD renderer and universal GPU/CPU SeedGen engine for Fabric, Sodium, and Iris Shaders.",
+  "name": "Openite",
+  "description": "Open-source OpenGL 4.6 GPU-accelerated LOD terrain generator and renderer for Fabric, Sodium, and Iris Shaders.",
   "authors": ["schniti269"],
+  "contact": {
+    "sources": "https://github.com/schniti269/openite",
+    "issues": "https://github.com/schniti269/openite/issues"
+  },
   "license": "MIT",
   "environment": "client",
   "entrypoints": {

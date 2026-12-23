@@ -9,4 +9,4 @@ pluginManagement {
     }
 }
 
-rootProject.name = 'nvidium-lod-seedgen'
+rootProject.name = 'openite'

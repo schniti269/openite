@@ -1,6 +1,6 @@
 {
-  "key.categories.lodseedgen": "LOD SeedGen",
-  "key.lodseedgen.open_config": "Open LOD Config Screen",
-  "key.lodseedgen.toggle_hud": "Toggle LOD Debug HUD",
-  "key.lodseedgen.debug_highlight": "Toggle Yellow LOD Debug Highlight"
+  "key.categories.lodseedgen": "Openite",
+  "key.lodseedgen.open_config": "Open Openite Config Screen",
+  "key.lodseedgen.toggle_hud": "Toggle Openite Debug HUD",
+  "key.lodseedgen.debug_highlight": "Toggle Openite Debug Overlay"
 }
