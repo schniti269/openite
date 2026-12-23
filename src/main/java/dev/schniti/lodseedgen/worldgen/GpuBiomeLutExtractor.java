@@ -77,6 +77,9 @@ public final class GpuBiomeLutExtractor implements AutoCloseable {
     private int biomeSsboId = 0;
     private boolean hasBiomeLut = false;
     private final Map<Biome, Integer> liveBiomeIndex = new ConcurrentHashMap<>();
+    private static final Set<String> unknownRules = ConcurrentHashMap.newKeySet();
+    private static final Set<String> unknownConds = ConcurrentHashMap.newKeySet();
+    private static final List<String> sampleBiomeLogs = new ArrayList<>();
 
     public int lookupBiomeIdx(Biome biome) {
         if (biome == null) return 0;
@@ -116,6 +119,9 @@ public final class GpuBiomeLutExtractor implements AutoCloseable {
             int seaLevel = (settings != null) ? settings.seaLevel() : gen.getSeaLevel();
             SurfaceRules.RuleSource surfaceRule = (settings != null) ? settings.surfaceRule() : null;
 
+            unknownRules.clear();
+            unknownConds.clear();
+            sampleBiomeLogs.clear();
             var wgCtx = new net.minecraft.world.level.levelgen.WorldGenerationContext(gen, level);
             List<BiomeEntry> palette = new ArrayList<>(64);
             Map<Biome, Integer> biomeToIdx = new HashMap<>(128);
@@ -187,8 +193,11 @@ public final class GpuBiomeLutExtractor implements AutoCloseable {
             hasBiomeLut = true;
             double ms = (System.nanoTime() - t0) / 1_000_000.0;
             LodSeedGenClient.LOGGER.info(
-                    "Baked 100% DYNAMIC GPU 5D Biome+SurfaceRule+TreeConfig LUT ({} live biomes, defaultBlockMat={}, defaultFluidMat={}) in {} ms",
-                    palette.size(), defaultBlockMat, defaultFluidMat, String.format("%.1f", ms));
+                    "Baked 100% DYNAMIC GPU 5D Biome+SurfaceRule+TreeConfig LUT ({} live biomes, defaultBlockMat={}, defaultFluidMat={}) in {} ms | unknownRules={} unknownConds={}",
+                    palette.size(), defaultBlockMat, defaultFluidMat, String.format("%.1f", ms), unknownRules, unknownConds);
+            if (!sampleBiomeLogs.isEmpty()) {
+                LodSeedGenClient.LOGGER.info("Dynamic Biome LUT sample: {}", String.join(" | ", sampleBiomeLogs));
+            }
         } catch (Throwable t) {
             hasBiomeLut = false;
             LodSeedGenClient.LOGGER.warn("Failed to bake dynamic GPU 5D Biome LUT: {}", t.getMessage());
@@ -227,6 +236,12 @@ public final class GpuBiomeLutExtractor implements AutoCloseable {
         int[] treeInfo = extractRealTreeInfo(level, b); // [leafMat, trunkMat, density(0..255), height]
 
         int idx = palette.size();
+        if (sampleBiomeLogs.size() < 12) {
+            String bName = (biomeKey != null) ? biomeKey.identifier().getPath() : "unknown";
+            String tName = (topState != null) ? topState.getBlock().toString() : "DEFAULT(" + defaultBlockMat + ")";
+            String sName = (subState != null) ? subState.getBlock().toString() : "DEFAULT(" + defaultBlockMat + ")";
+            sampleBiomeLogs.add(bName + "->top=" + tName + "(" + topMat + "),sub=" + sName + "(" + subMat + "),dens=" + treeInfo[2] + ",h=" + treeInfo[3]);
+        }
         palette.add(new BiomeEntry(
                 grassRgb, foliageRgb, waterRgb, defaultFluidMat,
                 topMat, subMat, treeInfo[0], treeInfo[1], treeInfo[2], treeInfo[3]
@@ -328,8 +343,11 @@ public final class GpuBiomeLutExtractor implements AutoCloseable {
         if (rule == null) return null;
         String cls = rule.getClass().getSimpleName();
         try {
-            if (cls.equals("StateRuleSource")) {
+            if (cls.equals("BlockRuleSource") || cls.equals("StateRuleSource")) {
                 return (BlockState) getFieldValue(rule, "resultState");
+            }
+            if (cls.equals("Bandlands")) {
+                return net.minecraft.world.level.block.Blocks.TERRACOTTA.defaultBlockState();
             }
             if (cls.equals("SequenceRuleSource")) {
                 @SuppressWarnings("unchecked")
@@ -350,6 +368,26 @@ public final class GpuBiomeLutExtractor implements AutoCloseable {
                 }
                 return null;
             }
+            // Dynamically unwrap modded / Lithostitched / Tectonic RuleSource wrappers (e.g. ReferenceRule, Sequence, Holder)
+            for (Field f : rule.getClass().getDeclaredFields()) {
+                f.setAccessible(true);
+                Object v = f.get(rule);
+                if (v instanceof SurfaceRules.RuleSource inner) {
+                    BlockState res = evalRule(inner, wgCtx, biomeHolder, biomeKey, biome, y, seaLevel, stoneDepthAbove, isSteep);
+                    if (res != null) return res;
+                } else if (v instanceof Holder<?> h && h.value() instanceof SurfaceRules.RuleSource inner) {
+                    BlockState res = evalRule(inner, wgCtx, biomeHolder, biomeKey, biome, y, seaLevel, stoneDepthAbove, isSteep);
+                    if (res != null) return res;
+                } else if (v instanceof List<?> list) {
+                    for (Object item : list) {
+                        if (item instanceof SurfaceRules.RuleSource inner) {
+                            BlockState res = evalRule(inner, wgCtx, biomeHolder, biomeKey, biome, y, seaLevel, stoneDepthAbove, isSteep);
+                            if (res != null) return res;
+                        }
+                    }
+                }
+            }
+            unknownRules.add(cls);
         } catch (Throwable ignored) {}
         return null;
     }
@@ -422,6 +460,7 @@ public final class GpuBiomeLutExtractor implements AutoCloseable {
                 double maxT = extractDoubleField(cond, "maxThreshold", 1.0);
                 return (0.0 >= minT && 0.0 <= maxT);
             }
+            unknownConds.add(cls);
         } catch (Throwable ignored) {}
         return false;
     }

@@ -355,6 +355,10 @@ public final class LodSeedGenClient implements ClientModInitializer {
             var serverLevel = client.getSingleplayerServer().overworld();
             activeWorldSeed = serverLevel.getSeed();
             compileActiveNoiseRouterToGpu(serverLevel);
+            if (gpuBiomeExtractor != null) {
+                int dt = activeDimensionId.contains("nether") ? 1 : (activeDimensionId.contains("end") ? 2 : 0);
+                gpuBiomeExtractor.extractAndUpload(serverLevel, dt);
+            }
             if ("true".equalsIgnoreCase(System.getProperty("lodseedgen.geobench"))) {
                 client.getSingleplayerServer().execute(() -> {
                     dev.schniti.lodseedgen.bench.GeoSurfaceBenchmark.runAll(serverLevel);
@@ -366,10 +370,6 @@ public final class LodSeedGenClient implements ClientModInitializer {
                 int pcx = (client.player != null) ? ((int) client.player.getX() >> 4) : 0;
                 int pcz = (client.player != null) ? ((int) client.player.getZ() >> 4) : 0;
                 gpuStructureExtractor.scanAndUpload(serverLevel, pcx, pcz, 128);
-            }
-            if (gpuBiomeExtractor != null) {
-                int dt = activeDimensionId.contains("nether") ? 1 : (activeDimensionId.contains("end") ? 2 : 0);
-                gpuBiomeExtractor.extractAndUpload(serverLevel, dt);
             }
             if (realWorldgenSampler != null) {
                 realWorldgenSampler.setActiveLevel(serverLevel);
@@ -606,10 +606,16 @@ public final class LodSeedGenClient implements ClientModInitializer {
     private static int acquireOrEvictSlot(long key) {
         int slot = brickPool.acquireSlot(key);
         if (slot < 0) {
-            octreeManager.evictIfOverBudget(evicted -> {
+            int freed = octreeManager.evictIfOverBudget(evicted -> {
                 brickPool.releaseSlot(evicted);
                 quadAllocator.freePages(evicted);
             });
+            if (freed == 0) {
+                octreeManager.evictCount(64, evicted -> {
+                    brickPool.releaseSlot(evicted);
+                    quadAllocator.freePages(evicted);
+                });
+            }
             slot = brickPool.acquireSlot(key);
         }
         if (slot >= 0) {
@@ -1564,6 +1570,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
         quadAllocator = new GpuPagedQuadAllocator(quadBudgetBytes);
         quadAllocator.initGpuBuffers();
 
+        octreeManager.setMaxResidentBricks(maxSlotsByVram);
         brickPool = new QuantizedBrickPool(maxSlotsByVram);
         brickMetaTable = new BrickMetaTable(maxSlotsByVram);
         brickMetaTable.initGpuBuffer();

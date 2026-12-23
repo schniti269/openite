@@ -25,7 +25,7 @@ public final class LodOctreeManager {
     private record PendingTask(long nodeKey, float priority) {}
 
     private final LodEngineConfig config;
-    private final int maxResidentBricks;
+    private int maxResidentBricks;
     private final Map<Long, BrickState> residentBricks = new HashMap<>();
     private final PriorityQueue<PendingTask> pendingQueue =
             new PriorityQueue<>(Comparator.comparingDouble(PendingTask::priority).reversed());
@@ -34,6 +34,10 @@ public final class LodOctreeManager {
     private boolean worldBootstrapped = false;
     private int forceLod = -1;
     private int activeRingR = 18; // Dynamically scales 18..26 from live screen-space angular FOV (zoom mods / spyglass!)
+
+    public void setMaxResidentBricks(int max) {
+        this.maxResidentBricks = Math.max(256, max);
+    }
 
     public int getForceLod() {
         return forceLod;
@@ -168,6 +172,12 @@ public final class LodOctreeManager {
         if (excess <= 0) {
             return 0;
         }
+        return evictCount(excess, onEvict);
+    }
+
+    /** Forces eviction of at least {@code count} LRU bricks (SeedGen first) when GPU slot pool is full. */
+    public int evictCount(int count, LongConsumer onEvict) {
+        if (count <= 0 || residentBricks.isEmpty()) return 0;
         List<BrickState> candidates = new ArrayList<>();
         for (BrickState s : residentBricks.values()) {
             if (s.provenance != BrickProvenance.PLAYER_MODIFIED) {
@@ -178,7 +188,7 @@ public final class LodOctreeManager {
         candidates.sort(Comparator.comparingInt((BrickState s) -> s.provenance.rank)
                 .thenComparingLong(s -> s.lastTouchedFrame));
         int evicted = 0;
-        for (int i = 0; i < Math.min(excess, candidates.size()); i++) {
+        for (int i = 0; i < Math.min(count, candidates.size()); i++) {
             BrickState victim = candidates.get(i);
             residentBricks.remove(victim.nodeKey);
             if (onEvict != null) {
