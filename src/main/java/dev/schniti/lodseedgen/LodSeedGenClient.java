@@ -728,7 +728,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
                 int pbz = Math.floorDiv((int) Math.floor(mc.player.getZ()), 32);
                 int rMinB = Math.max(1, config.rSimChunks / 2);
                 int rMaxB = Math.max(rMinB + 2, Math.min(config.rFullChunks / 2, 32)); // 64c exact Stage-5 trees (fits cleanly in RAM+VRAM with zero eviction thrash!)
-                boolean vramHeadroomOk = quadAllocator.getAllocatedBytes() < (quadAllocator.getCapacityBytes() * 85L) / 100L;
+                boolean vramHeadroomOk = quadAllocator.getUsedBytes() < (quadAllocator.getBudgetBytes() * 85L) / 100L;
                 int maxPerFrame = vramHeadroomOk ? 2 : 0; // Gentle background pacing -> zero FPS impact
                 int scheduled = 0;
                 for (int r = rMinB; r <= rMaxB && scheduled < maxPerFrame; r++) {
