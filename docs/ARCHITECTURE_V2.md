@@ -18,6 +18,21 @@
 
 ---
 
+## Two Orthogonal Axes: Spatial LOD (`0..12`) × Feature Stage (`1..5`)
+
+Spatial downsampling (our watertight `LOD 0..12` Chebyshev clipmap) and worldgen feature refinement (`Stages 1..5`) are **two orthogonal axes**, never replacements for each other:
+
+| Distance Ring | Spatial LOD (Chebyshev Clipmap) | Feature Stage (5-Stage Additive Ladder) |
+| :--- | :--- | :--- |
+| **Zone 1 (`0 .. 16c`)** | `1×1` (Vanilla / Sodium) | Full Minecraft (all 5 stages + ticks/entities) |
+| **Zone 2 (`16 .. 48c`)** | `1×1` (`LOD 0`, `32³` bricks) | Stages 1–3 (GPU) + Stage 4 (GPU Real Structure Stamps) + **Stage 5 (Exact CPU `FEATURES` Trees/Flora)** |
+| **Zone 3 (`48 .. 256c`)** | `2×2` to `4×4` (`LOD 1–2`) | Stages 1–3 (GPU) + Stage 4 (GPU Real Structure Stamps) + GPU Tree Impostors |
+| **Zone 4 (`256 .. 65,536c`)** | `8×8` to `4096×4096` (`LOD 3–12`) | Stages 1–3 (Full GPU `NoiseRouter` + `Biomes` + compiled `SurfaceRules` AST) |
+
+### Stage 5 Execution Strategy (Zero Redundant CPU Noise Math)
+- **Approach A (Primary — Async 2D GPU Readback):** After the GPU finishes Stages 1–3 for a Zone 2 brick (`32×32` columns), read back only the tiny 2D `(height, biomeId, surfaceMatId)` array (`~4 KB/brick`) asynchronously over PCIe into a lightweight virtual `WorldGenLevel` on CPU worker threads so `Feature.place()` places exact trees & flora **without ever running CPU `NoiseChunk`**.
+- **Approach B (Per-Mod Fallback):** For mods whose custom `Feature.place()` requires full 3D `ProtoChunk` internals, fall back cleanly to surface-only Zone 2 `ChunkStatus.FEATURES` -> `RealChunkBrickMesher`.
+
 ## Key Engineering Invariants
 1. **Zero Hardcoded Block or Biome Whitelists:** Every block comes from `BuiltInRegistries.BLOCK` (`1,189+` live vanilla + modded blocks with real `BlockStateModelSet` atlas UVs); every biome, fluid, and surface rule comes from Minecraft's live `NoiseGeneratorSettings` and `BiomeSource`.
 2. **Spatial LOD (`0..12`) is Pure Rendering Compression, Not a Separate Generator:** The same 5-Stage worldgen pipeline feeds all spatial scales (`32m .. 131km` bricks) inside a strict `<= 2,200 MB` VRAM budget on an 8 GB RTX 4070 Laptop GPU at `120–174 FPS` with Iris + Photon v1.4 shaders.
