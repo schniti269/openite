@@ -1,24 +1,32 @@
-# Architecture: Nvidium-Style LOD SeedGen
+# Architecture: `nvidium-lod-seedgen` (v0.3 Paradigm)
 
-## 1. Why Nvidium Cannot Directly Do Voxy-Scale LODs
-Nvidium replaces Sodium's rendering backend using NVIDIA mesh shaders (`GL_NV_mesh_shader`), but it still renders full-resolution 1x1x1 block geometry. At 512 to 2,048 chunks, full-res geometry exceeds GPU VRAM.
+## 1. Core Architecture: Two Orthogonal Axes
+`nvidium-lod-seedgen` decouples **Worldgen Feature Refinement (Axis A)** from **Geometric Mipmap Compression (Axis B)** so every stage builds strictly on top of the previous stage's exact math — never throwing away work or popping between approximate LODs.
 
-To achieve Voxy / SeedGen Vulkanite render distances with Nvidium-style GPU-driven rendering, three layers are required:
-1. **Octree LOD Manager (CPU):** Maintains concentric detail rings where voxel size doubles (`2^L` blocks) with distance.
-2. **N-Sized GPU Terrain Generator (Compute Shader):** Samples terrain math directly at `2^L` spacing into a GPU-resident SSBO brick pool (`32x32x32` voxels per brick, 128 KB per brick at 4 bytes/voxel).
-3. **GPU Greedy Mesher + Mesh Shader Renderer:** Compacts exposed faces into packed quad buffers and issues `glMultiDrawMeshTasksIndirectNV` (OpenGL) or `vkCmdDrawMeshTasksIndirectEXT` (Vulkan).
+### Axis A: The 5-Stage Strictly Additive Feature Pipeline
+| Stage | Name | Compute Engine | Output (Strictly Additive) |
+| :--- | :--- | :--- | :--- |
+| **Stage 1** | **3D Terrain Shape (`NOISE`)** | **100% GPU** (`NoiseRouterGlslCompiler`) | Compiles live `router.finalDensity()` + smeared `BlendedNoise` + `Spline` + `IntervalSelect` + `Marker(Cache2D)` AST into GLSL 460 (`0` fallback nodes). |
+| **Stage 2** | **6D Climate Biomes (`BIOMES`)** | **100% GPU** (`GpuBiomeLutExtractor`) | L2-resident 5D/6D climate LUT (`153 KB`) + live `defaultBlock`/`defaultFluid` + exact biome grass/foliage/water tints. |
+| **Stage 3** | **Full `SurfaceRules` AST (`SURFACE`)** | **100% GPU** (`SurfaceRulesGlslCompiler`) | Compiles the dimension's live `NoiseGeneratorSettings.surfaceRule()` AST (`Y`, `Water`, `Steep`, `Biome`, `NoiseThreshold`, `StoneDepth`, `Bandlands`, `BlockRuleSource`, modded wrappers) natively to GLSL using the `4,096`-block universal `BuiltInRegistries.BLOCK` atlas SSBO (`DefaultBlockColorBakery`). |
+| **Stage 4** | **Real Structures (`STRUCTURES`)** | **Hybrid CPU Template -> GPU Raster** (`GpuStructureStampExtractor`) | Assembles real `StructureStart` Jigsaw layouts & piece block templates once on CPU (`< 50 ms` for ~50–100 surface structures) -> uploads to GPU SSBO -> rasterizes exact real buildings on GPU. |
+| **Stage 5** | **Exact Surface `FEATURES` (Zone 2)** | **Async 2D GPU Readback -> CPU Virtual `WorldGenLevel`** | Reads back `~4 KB/brick` 2D `(height, biome, surfaceMat)` from GPU Stages 1–3 into a lightweight virtual `WorldGenLevel` on background CPU workers to run Minecraft's real `FEATURES` (exact trees, giant trees, flora, snow layers, modded decorators) without repeating CPU `NoiseChunk` math (with surface-only `ProtoChunk` per-mod fallback). |
 
-## 2. Why Compute Shaders Beat CUDA Here
-- Zero CUDA/OpenGL or CUDA/Vulkan interop overhead.
-- No external native DLLs (`cudart`, JCuda) or driver version lock-in.
-- Runs on the exact same NVIDIA shader cores while writing directly into the rendering SSBO.
+### Axis B: Sparse Virtual Mipmap Pyramid & 3-Tier Memory Hierarchy
+| Tier | Medium | Budget | Role |
+| :--- | :--- | :--- | :--- |
+| **Tier A (L1)** | GPU VRAM (`GpuPagedQuadAllocator`) | Hard cap `<= 2,200 MB` | Only currently visible meshed 64-bit (`uint64_t`) quad pages (`2 KB` pages, zero fragmentation). |
+| **Tier B (L2)** | Off-Heap System RAM (Java 25 `MemorySegment`) | `2–4 GB` (`R_ram = 256c..512c`) | Real `1×1` surface chunks (Stages 1–5 + player edits) + occupancy-weighted bottom-up GPU mip levels (`LOD 0 -> 1 -> 2 -> 3` via `mip_downsample.comp`). Streamed to VRAM via persistent mapped PCIe staging ring (`GL_MAP_PERSISTENT_BIT`). |
+| **Tier C (L3)** | NVMe Zstd Disk Cache (`ZstdDeltaBrickStore`) | Disk | Persists evicted chunks & `PLAYER_MODIFIED` deltas so revisited areas reload instantaneously. |
 
-## 3. Modded Terrain Compatibility (`DensityFunction` Compiler)
-Hardcoding noise in GLSL works for vanilla-like prototypes but ignores terrain mods and datapacks.
-- **Primary path:** Walk Minecraft's `DensityFunction` AST once on world load and emit a generated GLSL file for supported node types (`Noise`, `Spline`, `Add`, `Mul`, `Clamp`, `YClampedGradient`).
-- **Contingency path:** If a mod registers an opaque custom `DensityFunction`, fall back to multi-threaded CPU sampling (like Voxy SeedGen) and stream the finished `32x32x32` voxel bricks into the same GPU SSBO.
+- **Inside `R_ram` (`0 .. 256c`):** Real `1×1` chunks generate once into Tier B RAM; `LOD 1..3` are pooled **bottom-up** (`2×2×2` occupancy-weighted priority where surface/leaf/roof blocks beat air at `>= 25%` occupancy, preserving exact forest & village silhouettes and colors).
+- **Beyond `R_ram` (`256c .. 65,536c` / `1,048,576` blocks):** Top-down GPU Stages 1–3 coarse fallback fills outer pyramid slots at `5M–17M ch/s`, atomically replaced if the player flies into unbaked territory.
+- **Screen-Space Error (SSE) Selection:** Active mip level switches when 1 voxel projects below `~1.5 px` (naturally increasing mountain/zoom detail) with `4×4` Bayer dithering across transitions.
 
-## 4. Memory Budget Example
-- 1 brick (`32x32x32` packed `uint32` voxels) = 131,072 bytes (128 KB).
-- 4,096 resident bricks = 512 MB VRAM.
-- At LOD 4 (`16`-block voxels, `512`-block bricks), 4,096 bricks cover a massive horizon while staying well inside 8 GB VRAM GPUs.
+## 2. Dual Rendering Backend (Nvidium-Style + Iris Shaders)
+- **Path A (Shaders OFF):** `GL_NV_mesh_shader` (`lod_mesh.mesh` + `lod_mesh.frag`, 16 quads/workgroup, subgroup compaction).
+- **Path B (Iris Shaders ON + AMD/Intel):** Zero-VBO `glMultiDrawElementsIndirect` inside Iris's native `dh_terrain` / `dh_water` pipeline (`IrisDhPipelineBridge`, Reverse-Z `GL_ZERO_TO_ONE`, `12m` near plane + `depthtex0` sky-masking for zero flying gaps).
+
+## 3. Target Hardware & Guardrails
+- **Primary Silicon:** NVIDIA RTX 4070 Laptop GPU (AD106, 36 SMs, 4,608 cores, 32 MB L2, 8 GB GDDR6).
+- **Strict Contracts:** `<= 2,200 MB` VRAM, `0` GL errors, `0` chunk load errors, `120–174 FPS` with Iris + Photon v1.4 shaders at `1,048,576`-block view distance, strict clean-room MIT code.

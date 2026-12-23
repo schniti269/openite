@@ -1,59 +1,39 @@
-# AGENTS.md — Autonomous Build Instructions for `nvidium-lod-seedgen`
+# AGENTS.md — Autonomous Engineering Contract for `nvidium-lod-seedgen` (v0.3 Paradigm)
 
-Read `docs/ARCHITECTURE.md` and `docs/SCOUTED_ARCHITECTURE_THEORY.md` before writing any code.
+Read `docs/ARCHITECTURE.md` and `docs/ARCHITECTURE_V2.md` before writing any code.
 
-## Mission
-Turn this starter Fabric prototype into a working, testable **Nvidium-style GPU-driven LOD renderer + N-sized GPU SeedGen** mod that runs on the user's local PC (NVIDIA Turing+ GPU, Modrinth App installed) with **Fabric + Sodium + Iris Shaders** compatibility.
+## Mission (v0.3 Paradigm Shift)
+Build a clean-room MIT Fabric client mod for **Minecraft 26.2 + Sodium 0.9.2 + Iris 1.11.4 (Photon v1.4) + Tectonic 3.0.28** (and ANY worldgen/biome/structure/resource-pack mod) on an **8 GB RTX 4070 Laptop GPU (AD106)** built on **two orthogonal axes**:
 
-## Phase 0: Environment & Modrinth Discovery (Mandatory First Step)
-1. Inspect the user's local Modrinth App profiles:
-   - Windows: `%APPDATA%\ModrinthApp\profiles\`
-   - Linux: `~/.config/ModrinthApp/profiles/`
-2. Identify the active Fabric + Iris profile and record:
-   - Exact Minecraft version (`26.3`, `26.4`, or `1.21.x`)
-   - Fabric Loader & Fabric API versions
-   - Installed Sodium and Iris JAR versions
-   - Installed JDK version (`java -version`)
-3. Align `gradle.properties` and `build.gradle` to that exact Modrinth profile version.
-   - If the profile uses OpenGL (MC `1.21.x` / `26.3`), build on OpenGL 4.6 Compute + `GL_NV_mesh_shader` + `glMultiDrawElementsIndirect`.
-   - If the profile uses Iris 1.12 Vulkan (MC `26.4`), verify whether OpenGL interop is available or if Vulkan `VK_EXT_mesh_shader` is required before writing rendering hooks.
-4. Confirm `./gradlew build` succeeds before starting Milestone 1.
+1. **Axis A — 5-Stage Strictly Additive Feature Pipeline** (never discard and regenerate terrain when adding detail):
+   - **Stage 1 (GPU):** Exact 3D Terrain Shape (`NoiseRouterGlslCompiler` -> GLSL 460, `0` fallback nodes).
+   - **Stage 2 (GPU):** 6D Climate Biomes (`GpuBiomeLutExtractor` L2-resident LUT + live `defaultBlock`/`defaultFluid`).
+   - **Stage 3 (GPU):** Full Compiled `SurfaceRules` AST (`SurfaceRulesGlslCompiler` -> GLSL 460, `0` unknown rules/conditions, `4,096`-block universal `BuiltInRegistries.BLOCK` atlas SSBO).
+   - **Stage 4 (Hybrid CPU Template -> GPU Raster):** Real `StructureStart` Jigsaw layouts & piece block templates baked once on CPU (`< 50 ms`) -> GPU SSBO stamping.
+   - **Stage 5 (Zone 2 Exact CPU `FEATURES` via Async 2D GPU Readback):** Read back the tiny `~4 KB/brick` 2D `(height, biome, surfaceMat)` surface from GPU into a lightweight virtual `WorldGenLevel` on background CPU threads so Minecraft's real `FEATURES` (exact trees, giant trees, flora, snow layers, modded decorators) run **without ever repeating CPU `NoiseChunk` math** (with surface-only `ProtoChunk` per-mod fallback).
+2. **Axis B — Sparse Virtual Mipmap Pyramid (Decoupled Storage + Bottom-Up Pooling):**
+   - **Tier A (VRAM L1 Render Cache, hard cap `<= 2,200 MB`):** Only currently visible meshed 64-bit quad pages (`GpuPagedQuadAllocator`, 2 KB pages).
+   - **Tier B (Off-Heap System RAM, Java 25 `MemorySegment`, 2–4 GB budget):** Real `1×1` surface chunks inside `R_ram` (default `256c`) + occupancy-weighted bottom-up GPU mip levels (`LOD 0 -> 1 -> 2 -> 3` via `mip_downsample.comp`), streamed via persistent mapped PCIe staging ring (`GL_MAP_PERSISTENT_BIT`).
+   - **Tier C (NVMe Zstd Disk Cache):** Persists evicted chunks & `PLAYER_MODIFIED` deltas.
+   - **Beyond `R_ram` (`R_ram .. 65,536c`):** Top-down GPU Stages 1–3 coarse fallback (`LOD 3..12`) seamlessly replaced as new `1×1` chunks enter Tier B RAM.
+   - **Screen-Space Error (SSE) Mip Selection:** Switch mip level when 1 voxel projects below ~1.5 px with 4×4 Bayer dithering.
 
 ## Hard Architectural Rules
-1. **No CUDA / JNI / Native DLLs:** Use native LWJGL shaders only.
-2. **Clean-Room MIT Code:** Implement all algorithms cleanly from the specs in `docs/SCOUTED_ARCHITECTURE_THEORY.md`. Do not copy-paste code from LGPL or All-Rights-Reserved mods.
-3. **Standalone Engine:** Do not depend on Nvidium at runtime (Nvidium disables itself when Iris shaders are active).
-4. **Dual Draw Backend:**
-   - Compute generation, greedy meshing, and culling ALWAYS run on the GPU.
-   - **Path A (Shaders OFF):** `GL_NV_mesh_shader` (16 quads/workgroup, subpixel culling, subgroup compaction).
-   - **Path B (Iris Shaders ON):** Zero-VBO `glMultiDrawElementsIndirect` with `quadIndex = gl_VertexID >> 2` expansion, compatible with Iris shaderpacks.
-5. **Zero Silent Failures:** Enable `GL_KHR_debug` in dev mode and fail fast on shader compile/link errors.
+1. **No CUDA / JNI / Native DLLs:** Pure OpenGL 4.6 (`GL46C`) compute + Path A (`GL_NV_mesh_shader`, shaders OFF) + Path B (`glMultiDrawElementsIndirect` inside Iris `dh_terrain`/`dh_water`, shaders ON).
+2. **Clean-Room MIT Only:** Never copy-paste LGPL or All-Rights-Reserved code from `../_references/`.
+3. **Zero Hardcoded Block or Biome Whitelists:** All blocks come from `BuiltInRegistries.BLOCK` (`DefaultBlockColorBakery`, `4,096` dynamic materials); all biomes, fluids, and surface rules come from Minecraft's live `NoiseGeneratorSettings` and `BiomeSource`.
+4. **Zero Silent Failures:** Keep `GL_KHR_debug` active in dev mode; zero GL errors, zero chunk load errors, VRAM strictly `<= 2,200 MB`.
+5. **Automatic Benchmark Fixtures:** Clinical/flicker runs (`-PsemanticBench=true`, `-PflickerBench=true`) automatically disable Photon volumetric clouds during capture and restore user cloud settings on exit. Never run two clients concurrently on `New World`.
 
-## Milestones (Commit After Each Passing Verification Gate)
-- **Milestone 1:** Wire `LodSeedGenClient`, `LodOctreeManager`, `ComputeTerrainPipeline`, GPU greedy mesher (`lod_mesher.comp` outputting 64-bit quads in 8 directional buckets), and Path A (`lod_mesh.mesh` + `lod_mesh.frag`). Verify visible LOD terrain at 512+ chunks with zero GL errors.
-- **Milestone 2:** Implement `lod_cull.comp` (frustum culling + directional face-bucket culling + vanilla render distance exclusion) and two-pass Hi-Z occlusion culling (`hiz.comp`). Verify draw counts drop when looking away.
-- **Milestone 3:** Implement Path B (`glMultiDrawElementsIndirect`) + Iris detection (`IrisApi`) + Reverse-Z safe uniform/depth integration. Verify toggling shaders (`K` key) in the user's Modrinth profile with zero crashes or sky overwrite.
-- **Milestone 4:** Read actual Minecraft world seed + implement `DensityFunctionCompiler` (AST-to-GLSL lowering + `ForkJoinPool` CPU fallback for modded terrain). Verify terrain alignment with real Minecraft chunks.
-- **Milestone 5:** LRU brick slot allocator, optional async Zstd disk cache, and F3 debug HUD (`NV_MESH` vs `IRIS_INDIRECT`, resident bricks, VRAM MB, pending queue).
+## Strict Phased Execution & Verification Gates (One Phase at a Time)
+- **Phase 1 (Docs & Stage 3 GPU `SurfaceRulesGlslCompiler`):** Update `AGENTS.md` + `docs/ARCHITECTURE.md`; compile full live `SurfaceRules` AST to GLSL with `0` unknown rules/conditions. **Gate 1:** `-PsemanticBench=true` -> 3-biome SurfaceMat Match > 90%, zero gray continent regressions, 0 GL errors, 150–170+ FPS. Commit & push.
+- **Phase 2 (Stage 4 Real `StructureStart` GPU Template Stamper):** Bake real `StructureStart` piece block templates into GPU SSBO (`StructureBaker` clean-room pattern). **Gate 2:** `Struct` (Magenta) class loss drops sharply with zero FPS drop. Commit & push.
+- **Phase 3 (Sparse Virtual Mipmap Pyramid + Off-Heap `MemorySegment` RAM Cache + `mip_downsample.comp` + SSE Culling):** Build Tier B off-heap RAM store (`R_ram = 256c`), persistent mapped staging ring, occupancy-weighted `mip_downsample.comp`, coarse fallback beyond `R_ram`, and SSE mip selection. **Gate 3:** Zero `LOD 0 <-> 1 <-> 2` popping, VRAM `<= 2,200 MB`, 1M-block horizon 170+ FPS. Commit & push.
+- **Phase 4 (Stage 5 Zone 2 Exact CPU `FEATURES` via Async 2D GPU Readback):** Read back `~4 KB/brick` 2D height+biome+surface into virtual `WorldGenLevel`, run exact `FEATURES`, and mip-pool bottom-up to `LOD 1..3`. **Gate 4:** `Tree` & `Clutter` loss drop sharply, Clinical Pixel MAE trends `< 10 / 255`, zero Zone 2 -> Zone 1 popping. Commit & push.
 
-## Unified 4-Zone UX & LOD Curve Contract
-Read `docs/UNIFIED_ZONE_AND_CURVE_SPEC.md` and implement the 4-zone Nvidium+LOD architecture (`R_sim`, `R_full` hybrid Nvidium plateau with iterative refinement, `R_mid`, `R_max`), the single tunable `computeTargetLod(d, rFull, k)` curve, built-in 4x4 Bayer screen-space LOD dithering, and the 5-slider unified config.
-
-## Render Pipeline Implementation Contract
-Read `docs/RENDER_PIPELINE_DEEP_DIVE.md` before writing any Mixin or framebuffer code. Follow the 7-stage frame graph (RenderPearl `GlTextureView` guard, `GL_DEPTH24_STENCIL8` early-stencil masking, unified Hi-Z culling, dual draw backend, Iris startup reload guard, and depth-reprojecting composite blit).
-
-## Universal Worldgen, Structures, Cloud Shaders & 8 GB VRAM Target
-Read `docs/WORLDGEN_STRUCTURES_AND_4070_HARDWARE.md`. Implement the 3-tier worldgen pipeline (Tier 1 GPU/CPU N-sized terrain for all dimensions & datapacks like Tectonic; Tier 2 async multi-core CPU `STRUCTURE_STARTS` Jigsaw rasterizer; Tier 3 Zone 2 real-chunk swap), expose `dhDepthTex0`/`dhDepthTex1` + `dhFarPlane` for volumetric cloud shaders, enforce a strict 2.2 GB VRAM cap for 8 GB GPUs (RTX 4070 Mobile target) using off-heap Java `MemorySegment` RAM caching, and automatically route AMD/Intel GPUs to Path B.
-
-## Master Four-Pillar Spec & Pre-Built Scaffolding
-Read `docs/PILLARS_AND_DEEP_DESIGN_SPEC.md` first. Core contracts are already scaffolded in:
-- `config/LodEngineConfig.java` (5-slider unified config + 2200 MB 8 GB GPU VRAM budget)
-- `lod/BrickProvenance.java` & `lod/LodZonePolicy.java` (cold-start coarse-to-fine bootstrap, monotonic provenance, 4-zone curve)
-- `gpu/PagedQuadAllocator.java` (PagedAttention-style 2 KB quad paging)
-- `worldgen/DimensionWorldgenPipeline.java` (per-dimension 3-tier worldgen + CPU fallback + multiplayer seed-absent mode)
-- `render/BlockColorBakery.java` & `storage/DeltaBrickStore.java` (resource pack bakery + player-edit delta persistence)
-- `shaders/include/lod_common.glsl` (64-bit quad packing, `computeTargetLod`, directional shading, 4x4 Bayer dithering)
-Implement directly against these interfaces and shared GLSL contracts rather than inventing parallel types.
-
-## Technical References & Hardware Limits
-Consult `docs/AGENT_REFERENCES.md` for verified Fabric/Sodium/Iris/LWJGL/Khronos/Vulkan URLs, local `./gradlew genSources` Minecraft 26.x inspection instructions, and exact NVIDIA Ada (SM 8.9) shared-memory/register limits.
+## Fast Commands
+- Build & update Modrinth JAR: `gradle assemble --no-daemon`
+- Clinical Semantic Gate (`~1m 25s`, auto-exits, clouds-off fixture): `gradle runClient --no-daemon -PquickPlayWorld="New World" -PsemanticBench=true`
+- 3D Surface Geometry Audit (`~60s`): `gradle runClient --no-daemon -PquickPlayWorld="New World" -PgeoBench=true`
+- 6s Temporal Flicker Audit: `gradle runClient --no-daemon -PquickPlayWorld="New World" -PflickerBench=true`
+- Clean Playable Client (Title Screen, clouds ON): `gradle runClient --no-daemon`

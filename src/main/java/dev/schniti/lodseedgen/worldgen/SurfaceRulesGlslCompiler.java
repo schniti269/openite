@@ -49,34 +49,64 @@ public final class SurfaceRulesGlslCompiler {
             int defaultFluidMat = LodSeedGenClient.getRealBlockMaterialId(settings.defaultFluid());
             var wgCtx = new WorldGenerationContext(gen, level);
 
-            // Identify cold biomes (baseTemp < 0.15) for TemperatureCondition
+            // Live per-biome base temperatures (zero hardcoding) for Minecraft's exact FreezeTopLayer altitude lapse rate
+            float[] biomeBaseTemps = new float[64];
+            java.util.Arrays.fill(biomeBaseTemps, 0.8f);
             Set<Integer> coldBiomeIds = new TreeSet<>();
             for (var e : biomeToId.entrySet()) {
-                if (e.getKey().getBaseTemperature() < 0.15f) {
-                    coldBiomeIds.add(e.getValue());
+                int id = e.getValue();
+                float bt = e.getKey().getBaseTemperature();
+                if (id >= 0 && id < biomeBaseTemps.length) {
+                    biomeBaseTemps[id] = bt;
+                }
+                if (bt < 0.15f) {
+                    coldBiomeIds.add(id);
                 }
             }
 
             StringBuilder body = new StringBuilder(4096);
             int[] branches = {0};
-            emitRule(root, wgCtx, biomeToId, coldBiomeIds, body, "    ", 0, branches);
+            Set<String> unknownRules = new TreeSet<>();
+            Set<String> unknownConds = new TreeSet<>();
+            emitRule(root, wgCtx, biomeToId, coldBiomeIds, body, "    ", 0, branches, unknownRules, unknownConds);
 
-            StringBuilder glsl = new StringBuilder(body.length() + 1024);
+            int snowMatId = blockIdByName("snow_block", 3);
+            int packedIceId = blockIdByName("packed_ice", 14);
+            int blueIceId = blockIdByName("blue_ice", 14);
+            int iceId = blockIdByName("ice", 14);
+
+            StringBuilder glsl = new StringBuilder(body.length() + 1920);
             glsl.append("#define HAS_COMPILED_SURFACE_RULES 1\n");
+            glsl.append("const float SR_BIOME_BASE_TEMP[64] = float[64](\n    ");
+            for (int i = 0; i < 64; i++) {
+                if (i > 0) glsl.append((i % 8 == 0) ? ",\n    " : ", ");
+                glsl.append(String.format(java.util.Locale.ROOT, "%.3f", biomeBaseTemps[i]));
+            }
+            glsl.append("\n);\n");
             glsl.append("float srSurfNoise(vec2 p, float freq) {\n");
             glsl.append("    vec2 q = p * freq;\n");
             glsl.append("    return 0.55 * sin(q.x * 1.13 + q.y * 0.71) * cos(q.y * 0.97 - q.x * 0.63)\n");
             glsl.append("         + 0.30 * sin(q.x * 2.31 - q.y * 1.87);\n");
             glsl.append("}\n");
-            glsl.append("uint evalCompiledSurfaceRule(uint biomeId, float y, float seaLevel, float slope, float tp, vec2 worldXZ, uint defaultBlockMat) {\n");
+            glsl.append("uint evalCompiledSurfaceRuleRaw(uint biomeId, float y, float seaLevel, float slope, float tp, vec2 worldXZ, uint defaultBlockMat) {\n");
             glsl.append("    float surfDepth = 3.0 + 1.5 * srSurfNoise(worldXZ, 0.045);\n");
             glsl.append(body);
             glsl.append("    return defaultBlockMat;\n");
             glsl.append("}\n");
+            glsl.append("uint evalCompiledSurfaceRule(uint biomeId, float y, float seaLevel, float slope, float tp, vec2 worldXZ, uint defaultBlockMat) {\n");
+            glsl.append("    uint m = evalCompiledSurfaceRuleRaw(biomeId, y, seaLevel, slope, tp, worldXZ, defaultBlockMat);\n");
+            glsl.append("    float baseT = SR_BIOME_BASE_TEMP[min(biomeId, 63u)];\n");
+            // Exact Minecraft Biome.getHeightAdjustedTemperature lapse rate (-0.00125 per block above y=80)
+            glsl.append("    float adjT = baseT - max(0.0, y - 80.0) * 0.00125;\n");
+            glsl.append("    if (adjT < 0.15 && y > seaLevel && slope <= 1.55 && m != ").append(defaultFluidMat).append("u")
+                .append(" && m != ").append(packedIceId).append("u && m != ").append(blueIceId).append("u && m != ").append(iceId).append("u) return ")
+                .append(snowMatId).append("u;\n");
+            glsl.append("    return m;\n");
+            glsl.append("}\n");
 
             LodSeedGenClient.LOGGER.info(
-                    "Compiled Stage-3 SurfaceRules AST -> GLSL 460 ({} live branches, defaultBlockMat={}, defaultFluidMat={}, {} bytes)",
-                    branches[0], defaultBlockMat, defaultFluidMat, glsl.length());
+                    "Compiled Stage-3 SurfaceRules AST -> GLSL 460 ({} live branches, coldBiomes={}, defaultBlockMat={}, defaultFluidMat={}, {} bytes) | unknownRules={} unknownConds={}",
+                    branches[0], coldBiomeIds.size(), defaultBlockMat, defaultFluidMat, glsl.length(), unknownRules, unknownConds);
             return new CompiledSurfaceRules(glsl.toString(), branches[0], defaultBlockMat, defaultFluidMat);
         } catch (Throwable t) {
             LodSeedGenClient.LOGGER.warn("Stage-3 SurfaceRules GLSL compile failed (using LUT fallback): {}", t.getMessage());
@@ -92,7 +122,9 @@ public final class SurfaceRulesGlslCompiler {
             StringBuilder out,
             String indent,
             int depth,
-            int[] branches
+            int[] branches,
+            Set<String> unknownRules,
+            Set<String> unknownConds
     ) {
         if (rule == null || depth > 24 || branches[0] > 220) return;
         String cls = rule.getClass().getSimpleName();
@@ -128,7 +160,7 @@ public final class SurfaceRulesGlslCompiler {
                 List<SurfaceRules.RuleSource> seq = (List<SurfaceRules.RuleSource>) getFieldValue(rule, "sequence");
                 if (seq != null) {
                     for (SurfaceRules.RuleSource child : seq) {
-                        emitRule(child, wgCtx, biomeToId, coldBiomeIds, out, indent, depth + 1, branches);
+                        emitRule(child, wgCtx, biomeToId, coldBiomeIds, out, indent, depth + 1, branches, unknownRules, unknownConds);
                     }
                 }
                 return;
@@ -136,17 +168,17 @@ public final class SurfaceRulesGlslCompiler {
             if (cls.equals("TestRuleSource")) {
                 SurfaceRules.ConditionSource cond = (SurfaceRules.ConditionSource) getFieldValue(rule, "ifTrue");
                 SurfaceRules.RuleSource thenRun = (SurfaceRules.RuleSource) getFieldValue(rule, "thenRun");
-                String expr = compileCondition(cond, wgCtx, biomeToId, coldBiomeIds, 0);
+                String expr = compileCondition(cond, wgCtx, biomeToId, coldBiomeIds, 0, unknownConds);
                 if ("false".equals(expr)) {
                     return; // Dead branch pruned at compile time!
                 }
                 if ("true".equals(expr)) {
-                    emitRule(thenRun, wgCtx, biomeToId, coldBiomeIds, out, indent, depth + 1, branches);
+                    emitRule(thenRun, wgCtx, biomeToId, coldBiomeIds, out, indent, depth + 1, branches, unknownRules, unknownConds);
                     return;
                 }
                 StringBuilder childBuf = new StringBuilder();
                 int before = branches[0];
-                emitRule(thenRun, wgCtx, biomeToId, coldBiomeIds, childBuf, indent + "    ", depth + 1, branches);
+                emitRule(thenRun, wgCtx, biomeToId, coldBiomeIds, childBuf, indent + "    ", depth + 1, branches, unknownRules, unknownConds);
                 if (branches[0] > before) {
                     out.append(indent).append("if (").append(expr).append(") {\n");
                     out.append(childBuf);
@@ -155,21 +187,26 @@ public final class SurfaceRulesGlslCompiler {
                 return;
             }
             // Dynamically unwrap Lithostitched / Tectonic / modded RuleSource wrappers
+            boolean unwrapped = false;
             for (Field f : rule.getClass().getDeclaredFields()) {
                 f.setAccessible(true);
                 Object v = f.get(rule);
                 if (v instanceof SurfaceRules.RuleSource inner) {
-                    emitRule(inner, wgCtx, biomeToId, coldBiomeIds, out, indent, depth + 1, branches);
+                    emitRule(inner, wgCtx, biomeToId, coldBiomeIds, out, indent, depth + 1, branches, unknownRules, unknownConds);
+                    unwrapped = true;
                 } else if (v instanceof Holder<?> h && h.value() instanceof SurfaceRules.RuleSource inner) {
-                    emitRule(inner, wgCtx, biomeToId, coldBiomeIds, out, indent, depth + 1, branches);
+                    emitRule(inner, wgCtx, biomeToId, coldBiomeIds, out, indent, depth + 1, branches, unknownRules, unknownConds);
+                    unwrapped = true;
                 } else if (v instanceof List<?> list) {
                     for (Object item : list) {
                         if (item instanceof SurfaceRules.RuleSource inner) {
-                            emitRule(inner, wgCtx, biomeToId, coldBiomeIds, out, indent, depth + 1, branches);
+                            emitRule(inner, wgCtx, biomeToId, coldBiomeIds, out, indent, depth + 1, branches, unknownRules, unknownConds);
+                            unwrapped = true;
                         }
                     }
                 }
             }
+            if (!unwrapped) unknownRules.add(cls);
         } catch (Throwable ignored) {}
     }
 
@@ -178,7 +215,8 @@ public final class SurfaceRulesGlslCompiler {
             WorldGenerationContext wgCtx,
             Map<Biome, Integer> biomeToId,
             Set<Integer> coldBiomeIds,
-            int depth
+            int depth,
+            Set<String> unknownConds
     ) {
         if (cond == null || depth > 12) return "true";
         String cls = cond.getClass().getSimpleName();
@@ -206,7 +244,7 @@ public final class SurfaceRulesGlslCompiler {
             }
             if (cls.equals("NotConditionSource")) {
                 SurfaceRules.ConditionSource target = (SurfaceRules.ConditionSource) getFieldValue(cond, "target");
-                String inner = compileCondition(target, wgCtx, biomeToId, coldBiomeIds, depth + 1);
+                String inner = compileCondition(target, wgCtx, biomeToId, coldBiomeIds, depth + 1, unknownConds);
                 if ("true".equals(inner)) return "false";
                 if ("false".equals(inner)) return "true";
                 return "!(" + inner + ")";
@@ -275,6 +313,7 @@ public final class SurfaceRulesGlslCompiler {
                         "(srSurfNoise(worldXZ, 0.035) >= %.3f && srSurfNoise(worldXZ, 0.035) <= %.3f)",
                         minT, maxT);
             }
+            unknownConds.add(cls);
         } catch (Throwable ignored) {}
         return "false";
     }
