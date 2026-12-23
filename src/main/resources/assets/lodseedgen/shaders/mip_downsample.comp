@@ -1,0 +1,120 @@
+#version 460 core
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+// v0.3 Axis B: Occupancy-Weighted Bottom-Up GPU Mip-Pooling Kernel (LOD k -> LOD k+1)
+// Pools 2x2x2 child voxels from 8 child brick slots in VoxelBuffer into 1 parent brick slot.
+// Non-air surface/leaf/roof blocks beat air whenever occupancy >= 25% (occupiedCount >= 2 of 8),
+// preventing trees, pitched roofs, fences, and spires from dissolving into air across LOD transitions!
+
+const uint BRICK_DIM = 32u;
+const uint BRICK_VOXELS = 32768u;
+
+layout(std430, binding = 0) buffer VoxelBuffer {
+    uint voxels[];
+};
+
+// childSlots[0..7] for octants (ox + oy*2 + oz*4); -1 if child not resident
+uniform int uChildSlots[8];
+uniform int uParentSlot;
+
+uint voxelMat(uint v)   { return v & 0xFFFu; }
+uint voxelLight(uint v) { return (v >> 12u) & 0xFFu; }
+uint voxelBiome(uint v) { return (v >> 20u) & 0xFFu; }
+
+uint packVoxel(uint matId, uint light, uint biomeId) {
+    return (matId & 0xFFFu) | ((light & 0xFFu) << 12u) | ((biomeId & 0xFFu) << 20u);
+}
+
+// Priority: solid/leaf/structure blocks (3) > water/translucent (1) > air (0)
+uint matPriority(uint m) {
+    if (m == 0u) return 0u;
+    if (m == 4u) return 1u; // water
+    return 3u;
+}
+
+void main() {
+    uvec3 p = gl_GlobalInvocationID.xyz;
+    if (p.x >= BRICK_DIM || p.y >= BRICK_DIM || p.z >= BRICK_DIM) return;
+
+    // Determine which octant child brick supplies this parent voxel's 2x2x2 block
+    uint ox = p.x >> 4u;
+    uint oy = p.y >> 4u;
+    uint oz = p.z >> 4u;
+    int octant = int(ox + (oy << 1u) + (oz << 2u));
+    int cSlot = uChildSlots[octant];
+
+    uint outIdx = uint(uParentSlot) * BRICK_VOXELS + p.x + (p.z * BRICK_DIM) + (p.y * BRICK_DIM * BRICK_DIM);
+    if (cSlot < 0) {
+        voxels[outIdx] = 0u;
+        return;
+    }
+
+    uint cx0 = (p.x & 15u) << 1u;
+    uint cy0 = (p.y & 15u) << 1u;
+    uint cz0 = (p.z & 15u) << 1u;
+    uint cBase = uint(cSlot) * BRICK_VOXELS;
+
+    uint candMat[8];
+    uint candCnt[8];
+    uint candPrio[8];
+    uint candBiome[8];
+    uint numCand = 0u;
+
+    uint solidCount = 0u;
+    uint waterCount = 0u;
+    uint sumSky = 0u;
+    uint sumBlk = 0u;
+
+    for (uint dy = 0u; dy < 2u; dy++) {
+        uint yOff = (cy0 + dy) * BRICK_DIM * BRICK_DIM;
+        for (uint dz = 0u; dz < 2u; dz++) {
+            uint zOff = yOff + (cz0 + dz) * BRICK_DIM;
+            for (uint dx = 0u; dx < 2u; dx++) {
+                uint v = voxels[cBase + zOff + (cx0 + dx)];
+                uint m = voxelMat(v);
+                if (m == 0u) continue;
+                uint pr = matPriority(m);
+                if (pr >= 3u) solidCount++; else waterCount++;
+                uint lg = voxelLight(v);
+                sumSky += (lg >> 4u) & 0xFu;
+                sumBlk += lg & 0xFu;
+                uint bi = voxelBiome(v);
+
+                bool found = false;
+                for (uint i = 0u; i < numCand; i++) {
+                    if (candMat[i] == m) {
+                        candCnt[i]++;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found && numCand < 8u) {
+                    candMat[numCand] = m;
+                    candCnt[numCand] = 1u;
+                    candPrio[numCand] = pr;
+                    candBiome[numCand] = bi;
+                    numCand++;
+                }
+            }
+        }
+    }
+
+    // Occupancy-weighted threshold: non-air wins whenever >= 25% occupied (2+ of 8 voxels)
+    uint totalOcc = solidCount + waterCount;
+    if (totalOcc < 2u || numCand == 0u) {
+        voxels[outIdx] = 0u;
+        return;
+    }
+
+    // Pick highest-priority / modal occupied material (surface/leaf/roof beats water & air)
+    uint bestIdx = 0u;
+    for (uint i = 1u; i < numCand; i++) {
+        if (candPrio[i] > candPrio[bestIdx]
+                || (candPrio[i] == candPrio[bestIdx] && candCnt[i] > candCnt[bestIdx])) {
+            bestIdx = i;
+        }
+    }
+    uint avgSky = min(15u, (sumSky + (totalOcc >> 1u)) / totalOcc);
+    uint avgBlk = min(15u, (sumBlk + (totalOcc >> 1u)) / totalOcc);
+    voxels[outIdx] = packVoxel(candMat[bestIdx], (avgSky << 4u) | avgBlk, candBiome[bestIdx]);
+}

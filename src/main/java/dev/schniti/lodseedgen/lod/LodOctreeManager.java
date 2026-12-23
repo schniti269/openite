@@ -48,15 +48,31 @@ public final class LodOctreeManager {
     }
 
     /**
-     * Scales LOD ring reach purely from projected screen-space angular coverage (cot(fov/2)).
-     * Zooming in (e.g. FOV=30 deg) naturally upgrades distant mountains & peaks to finer LODs!
+     * v0.3 Axis B Screen-Space Error (SSE) Mip Selection:
+     * Computes ring reach directly from projected screen-space pixel error (target <= 1.5 px per voxel)
+     * given live viewport height & vertical FOV. Zooming in or higher resolutions automatically promote
+     * distant mountains and structures to finer mip levels!
      */
-    public void updateFovScale(double fovDeg) {
-        double clamped = Math.max(15.0, Math.min(90.0, fovDeg));
-        double scale = Math.tan(Math.toRadians(35.0)) / Math.tan(Math.toRadians(clamped * 0.5));
-        double clampedScale = Math.max(1.0, Math.min(1.45, scale));
-        int evenR = ((int) Math.round(18.0 * clampedScale) + 1) & ~1;
+    public void updateSseProjection(double fovDeg, int screenHeightPx) {
+        double clampedFov = Math.max(15.0, Math.min(90.0, fovDeg));
+        double h = Math.max(480.0, screenHeightPx);
+        double sseDistBlocks = h / (2.0 * Math.tan(Math.toRadians(clampedFov * 0.5)) * 1.5);
+        int rawBricks = (int) Math.round(sseDistBlocks / (double) SECTION_VOXELS);
+        int evenR = (rawBricks + 1) & ~1;
         this.activeRingR = Math.max(18, Math.min(26, evenR));
+    }
+
+    public void updateFovScale(double fovDeg) {
+        updateSseProjection(fovDeg, 1080);
+    }
+
+    /** Queues a resident parent brick (LOD 1..3) for bottom-up mip-pooling replacement once a child enters Tier B RAM. */
+    public void queueBottomUpMipRebuild(long parentKey) {
+        BrickState st = residentBricks.get(parentKey);
+        if (st != null && st.provenance != BrickProvenance.PLAYER_MODIFIED) {
+            st.dirty = true;
+            pendingQueue.add(new PendingTask(parentKey, 5000.0f - LodNodeKey.unpackLod(parentKey) * 100.0f));
+        }
     }
 
     public int getActiveRingR() {

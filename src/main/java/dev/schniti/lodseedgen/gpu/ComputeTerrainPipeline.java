@@ -20,11 +20,16 @@ public final class ComputeTerrainPipeline implements AutoCloseable {
     private int terrainProgramId = 0;
     private int mesherProgramId = 0;
     private int fusedProgramId = 0;
+    private int mipDownsampleProgramId = 0;
     private int voxelSsboId = 0;
     private int quadCounterSsboId = 0;
     private int brickFlagsSsboId = 0;
     private int fusedBatchSsboId = 0;
+    private final PersistentStagingRing stagingRing = new PersistentStagingRing();
     private final int[] fusedBatchCpu = new int[SCRATCH_VOXEL_SLOTS * 8];
+    private int mipChildSlotsLoc = -1;
+    private int mipParentSlotLoc = -1;
+    private long bottomUpMipsDispatched = 0L;
 
     private int uWorldSeedLoc;
     private int uBrickOriginLoc;
@@ -74,6 +79,17 @@ public final class ComputeTerrainPipeline implements AutoCloseable {
         mBrickIdxLoc = GL46.glGetUniformLocation(mesherProgramId, "uBrickIdx");
         mQuadBaseOffsetLoc = GL46.glGetUniformLocation(mesherProgramId, "uQuadBaseOffset");
         mQuadCapacityLoc = GL46.glGetUniformLocation(mesherProgramId, "uQuadCapacity");
+
+        try {
+            mipDownsampleProgramId = ShaderCompiler.compileComputeProgram("mip_downsample.comp");
+            mipChildSlotsLoc = GL46.glGetUniformLocation(mipDownsampleProgramId, "uChildSlots");
+            mipParentSlotLoc = GL46.glGetUniformLocation(mipDownsampleProgramId, "uParentSlot");
+            stagingRing.init();
+            LodSeedGenClient.LOGGER.info("v0.3 Axis B Bottom-Up GPU Mip-Pooling (mip_downsample.comp) + Persistent Staging Ring ready!");
+        } catch (Throwable t) {
+            LodSeedGenClient.LOGGER.warn("Bottom-up mip_downsample.comp unavailable: {}", t.getMessage());
+            mipDownsampleProgramId = 0;
+        }
 
         long totalBytes = (long) SCRATCH_VOXEL_SLOTS * VOXELS_PER_BRICK * Integer.BYTES;
         voxelSsboId = GL46.glCreateBuffers();
@@ -347,8 +363,79 @@ public final class ComputeTerrainPipeline implements AutoCloseable {
         return maxResidentBricks;
     }
 
+    /**
+     * v0.3 Axis B: Streams up to 8 child bricks from Tier B Off-Heap MemorySegment RAM via PersistentStagingRing
+     * (zero synchronous glBufferSubData stalls), pools them bottom-up via occupancy-weighted mip_downsample.comp,
+     * and meshes the resulting parent brick directly into the VRAM L1 QuadPool.
+     */
+    public boolean dispatchMipDownsampleFromRam(
+            dev.schniti.lodseedgen.storage.RamMipmapPyramidStore ramStore,
+            long parentKey, int brickIdx,
+            int quadPoolSsboId, int brickMetaSsboId,
+            int quadBaseOffset, int quadCapacity
+    ) {
+        if (mipDownsampleProgramId == 0 || !stagingRing.isReady() || ramStore == null) {
+            return false;
+        }
+        int lod = LodNodeKey.unpackLod(parentKey);
+        if (lod <= 0) return false;
+        int px = LodNodeKey.unpackX(parentKey);
+        int py = LodNodeKey.unpackY(parentKey);
+        int pz = LodNodeKey.unpackZ(parentKey);
+
+        int[] childSlots = new int[]{-1, -1, -1, -1, -1, -1, -1, -1};
+        int presentCount = 0;
+        // Reserve top scratch slots 240..248 exclusively for bottom-up mip-pooling (no collision with batch slots)
+        final int baseScratch = SCRATCH_VOXEL_SLOTS - 16;
+        for (int oz = 0; oz < 2; oz++) {
+            for (int oy = 0; oy < 2; oy++) {
+                for (int ox = 0; ox < 2; ox++) {
+                    int oct = ox + (oy << 1) + (oz << 2);
+                    long childKey = LodNodeKey.pack(lod - 1, (px << 1) + ox, (py << 1) + oy, (pz << 1) + oz);
+                    int ringSlot = stagingRing.acquireSlot();
+                    if (ramStore.copyBrickToStaging(childKey, stagingRing.getMappedBuffer(), stagingRing.getSlotByteOffset(ringSlot))) {
+                        int dstScratch = baseScratch + oct;
+                        long dstOffset = (long) dstScratch * VOXELS_PER_BRICK * Integer.BYTES;
+                        stagingRing.copySlotToSsbo(ringSlot, voxelSsboId, dstOffset);
+                        childSlots[oct] = dstScratch;
+                        presentCount++;
+                    }
+                }
+            }
+        }
+        if (presentCount == 0) {
+            return false;
+        }
+        int parentScratch = baseScratch + 8;
+        GL43.glMemoryBarrier(GL43.GL_BUFFER_UPDATE_BARRIER_BIT | GL43.GL_SHADER_STORAGE_BARRIER_BIT);
+
+        GL46.glUseProgram(mipDownsampleProgramId);
+        GL46.glBindBufferBase(GL43.GL_SHADER_STORAGE_BUFFER, 0, voxelSsboId);
+        GL46.glUniform1iv(mipChildSlotsLoc, childSlots);
+        GL46.glUniform1i(mipParentSlotLoc, parentScratch);
+        GL46.glDispatchCompute(8, 8, 8); // 32/4 = 8 workgroups per axis
+        GL43.glMemoryBarrier(GL43.GL_SHADER_STORAGE_BARRIER_BIT);
+
+        // Mark all 16 vertical tiles active for the mesher and mesh directly into VRAM L1 QuadPool
+        GL46.glNamedBufferSubData(brickFlagsSsboId, (long) parentScratch * Integer.BYTES, new int[]{0x0000FFFF});
+        dispatchGreedyMesh(parentScratch, brickIdx, quadPoolSsboId, brickMetaSsboId, quadBaseOffset, quadCapacity);
+        GL43.glMemoryBarrier(GL43.GL_SHADER_STORAGE_BARRIER_BIT);
+        bottomUpMipsDispatched++;
+        return true;
+    }
+
+    public long getBottomUpMipsDispatched() {
+        return bottomUpMipsDispatched;
+    }
+
+    public boolean isMipPoolingReady() {
+        return mipDownsampleProgramId != 0 && stagingRing.isReady();
+    }
+
     @Override
     public void close() {
+        stagingRing.close();
+        if (mipDownsampleProgramId != 0) GL46.glDeleteProgram(mipDownsampleProgramId);
         if (fusedBatchSsboId != 0) GL46.glDeleteBuffers(fusedBatchSsboId);
         if (brickFlagsSsboId != 0) GL46.glDeleteBuffers(brickFlagsSsboId);
         if (quadCounterSsboId != 0) GL46.glDeleteBuffers(quadCounterSsboId);

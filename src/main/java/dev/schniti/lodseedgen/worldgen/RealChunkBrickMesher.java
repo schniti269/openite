@@ -36,7 +36,7 @@ import java.util.concurrent.Executors;
  *      comfortably in ~300-1200 quads (well under MAX_QUADS = 4096) — ZERO horizontal slice artifacts or void holes!
  */
 public final class RealChunkBrickMesher implements AutoCloseable {
-    public record CompletedRealBrick(long brickKey, long[] quads) {}
+    public record CompletedRealBrick(long brickKey, long[] quads, int[] packedVoxels32k) {}
 
     private static final int MIN_BY = 1; // Y = 32..63
     private static final int MAX_BY = 7; // Y = 224..255
@@ -218,7 +218,7 @@ public final class RealChunkBrickMesher implements AutoCloseable {
                 }
             }
             if (!anyNonAir) {
-                completedQueue.add(new CompletedRealBrick(LodNodeKey.pack(0, bx, by, bz), new long[0]));
+                completedQueue.add(new CompletedRealBrick(LodNodeKey.pack(0, bx, by, bz), new long[0], null));
                 continue;
             }
 
@@ -276,7 +276,7 @@ public final class RealChunkBrickMesher implements AutoCloseable {
             }
 
             if (visibleSolids == 0) {
-                completedQueue.add(new CompletedRealBrick(LodNodeKey.pack(0, bx, by, bz), new long[0]));
+                completedQueue.add(new CompletedRealBrick(LodNodeKey.pack(0, bx, by, bz), new long[0], null));
                 continue;
             }
 
@@ -396,8 +396,27 @@ public final class RealChunkBrickMesher implements AutoCloseable {
                 }
             }
 
+            // Pack interior 32x32x32 voxels for Tier B Off-Heap MemorySegment RAM Pyramid & bottom-up mip-pooling
+            int[] packedVoxels32k = new int[32768];
+            for (int ly = 0; ly < 32; ly++) {
+                int py = ly + 1;
+                int yOff32 = ly << 10;
+                for (int lz = 0; lz < 32; lz++) {
+                    int pz = lz + 1;
+                    int zOff32 = yOff32 | (lz << 5);
+                    int matRow = (py * 34 + pz) * 34;
+                    for (int lx = 0; lx < 32; lx++) {
+                        int m = mats[matRow + lx + 1] & 0xFFFF;
+                        if (m == 0) continue;
+                        int lt = lights[zOff32 | lx] & 0xFF;
+                        int bIdx = colBiome[((lz >> 2) << 3) | (lx >> 2)] & 0xFF;
+                        packedVoxels32k[zOff32 | lx] = (m & 0xFFF) | ((lt & 0xFF) << 12) | ((bIdx & 0xFF) << 20);
+                    }
+                }
+            }
+
             long[] exact = Arrays.copyOf(outBuf, qCount);
-            completedQueue.add(new CompletedRealBrick(LodNodeKey.pack(0, bx, by, bz), exact));
+            completedQueue.add(new CompletedRealBrick(LodNodeKey.pack(0, bx, by, bz), exact, packedVoxels32k));
         }
     }
 
