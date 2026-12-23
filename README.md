@@ -32,7 +32,11 @@
   <img src="docs/assets/header_architecture.png" alt="v0.3 Two-Axis Architecture" height="44" />
 </p>
 
-Openite replaces fragmented 4-mod LOD stacks with one unified engine built on **two orthogonal axes**: **how much detail a chunk has** (5 additive generation levels) and **how coarsely it is drawn at distance** (bottom-up mipmap pyramid).
+### Why This Architecture?
+
+Modern GPU-driven renderers already proved that *drawing* hundreds of chunks is fast — the real bottleneck has always been **CPU chunk generation**. Waiting on CPU chunk loaders to fill a horizon takes hours, bolting separate seed-generators onto separate LOD renderers fragments the stack, and generating coarse LODs independently from scratch causes terrain and trees to pop when real chunks arrive.
+
+Openite takes a different path: **generate real terrain iteratively on the GPU first**, keep it in off-heap RAM without drawing every `1×1` block at distance, and **sample/pool LODs bottom-up** from that exact terrain for rendering. Stages **1–3** (3D noise, biomes, surface rules) already run **100% on GPU**; Stages **4–5** (Jigsaw structures and exact `PlacedFeature` trees/flora) currently use a **GPU-assisted hybrid CPU pass** because Minecraft's Java feature APIs are CPU-bound. *If you have a clean, mod-agnostic way to push Stages 4–5 further onto the GPU, pull requests are very welcome!*
 
 ### How It Works: Generate Once → Simplify for Distance
 
