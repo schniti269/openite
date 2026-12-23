@@ -1,6 +1,6 @@
-# AGENTS.md — Autonomous Engineering Contract for **Openite** (`schniti269/openite`, v0.3 Paradigm)
+# AGENTS.md — Engineering Contract for **Openite** (`schniti269/openite`, v0.3 Architecture)
 
-Read `docs/ARCHITECTURE.md` and `docs/ARCHITECTURE_V2.md` before writing any code.
+Read `docs/ARCHITECTURE.md` before writing any code.
 
 ## Mission (v0.3 Paradigm Shift)
 Build a clean-room MIT Fabric client mod for **Minecraft 26.2 + Sodium 0.9.2 + Iris 1.11.4 (Photon v1.4) + Tectonic 3.0.28** (and ANY worldgen/biome/structure/resource-pack mod) on an **8 GB RTX 4070 Laptop GPU (AD106)** built on **two orthogonal axes**:
