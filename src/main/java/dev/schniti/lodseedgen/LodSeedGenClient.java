@@ -105,10 +105,17 @@ public final class LodSeedGenClient implements ClientModInitializer {
     private static String activeDimensionId = "minecraft:overworld";
     private static int lastStructScanCx = Integer.MIN_VALUE;
     private static int lastStructScanCz = Integer.MIN_VALUE;
+    private static String savedPhotonCloudsConfig = null;
 
     @Override
     public void onInitializeClient() {
         LOGGER.info("Initializing {} v0.2.0-alpha for Minecraft 26.2...", MOD_ID);
+        // Automatic benchmark fixture: disable Photon volumetric clouds during automated clinical/flicker runs
+        // and restore the user's exact cloud config on exit so tests are never obscured by clouds!
+        if (Boolean.getBoolean("lodseedgen.semantic") || Boolean.getBoolean("lodseedgen.flicker")
+                || Boolean.getBoolean("lodseedgen.clinical")) {
+            applyBenchmarkCloudsOffFixture();
+        }
         Path configPath = Path.of("config", "lodseedgen.properties");
         config = LodEngineConfig.load(configPath);
         config.validate();
@@ -1666,7 +1673,43 @@ public final class LodSeedGenClient implements ClientModInitializer {
         if (computePipeline != null) computePipeline.close();
         if (brickPool != null) brickPool.close();
         if (quadAllocator != null) quadAllocator.close();
+        if (realChunkMesher != null) realChunkMesher.close();
+        restoreBenchmarkCloudsFixture();
         gpuInitialized = false;
+    }
+
+    private static void applyBenchmarkCloudsOffFixture() {
+        try {
+            Path p = Path.of("shaderpacks", "photon_v1.4.zip.txt");
+            if (java.nio.file.Files.exists(p)) {
+                savedPhotonCloudsConfig = java.nio.file.Files.readString(p);
+            } else {
+                savedPhotonCloudsConfig = "";
+            }
+            java.nio.file.Files.createDirectories(p.getParent());
+            java.nio.file.Files.writeString(p,
+                    "# Automated clinical benchmark fixture (clouds disabled; auto-restored on exit)\n"
+                            + "CLOUDS_ALTOCUMULUS=false\n"
+                            + "CLOUDS_CIRRUS=false\n"
+                            + "CLOUDS_CUMULUS=false\n"
+                            + "CLOUDS_CUMULUS_CONGESTUS=false\n"
+                            + "CLOUDS_NOCTILUCENT=false\n");
+            LOGGER.info("[BenchFixture] Temporarily disabled Photon clouds for deterministic clinical captures.");
+        } catch (Throwable t) {
+            LOGGER.warn("[BenchFixture] Could not apply clouds-off fixture: {}", t.getMessage());
+        }
+    }
+
+    private static void restoreBenchmarkCloudsFixture() {
+        if (savedPhotonCloudsConfig == null) return;
+        try {
+            Path p = Path.of("shaderpacks", "photon_v1.4.zip.txt");
+            java.nio.file.Files.writeString(p, savedPhotonCloudsConfig);
+            savedPhotonCloudsConfig = null;
+            LOGGER.info("[BenchFixture] Restored user's Photon clouds config.");
+        } catch (Throwable t) {
+            LOGGER.warn("[BenchFixture] Could not restore Photon clouds config: {}", t.getMessage());
+        }
     }
 
     public static LodEngineConfig getConfig() { return config; }

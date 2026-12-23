@@ -482,30 +482,39 @@ void main() {
             }
         }
 
-        // 3c. Cliff vertical side walls (faces 2, 3, 4, 5) + 1-voxel outer skirt (eliminates brick-border slits!)
+        // 3c. Watertight cliff vertical side walls (faces 2, 3, 4, 5):
+        //   - Extends outer brick borders down 6 voxels (closed surface across steep brick edges!)
+        //   - Bridges vertical brick boundaries (ly >= 32 adjacent to nb < 32) so steep mountains NEVER have horizontal void slits!
         for (uint cx = 0u; cx < 32u; cx++) {
             int ly = sLocalY[cx][z];
-            if (ly < 0 || ly >= 32) continue;
+            if (ly < 0) continue;
             uint v = sTopVoxel[cx][z];
-            int nbZm = (z > 0u) ? sLocalY[cx][z - 1u] : (ly - 1);
-            if (ly > nbZm) {
-                uint h = uint(min(ly - max(nbZm, -1), ly + 1));
-                emitQuadFused(2u, 1u, min(h, 32u), uvec3(cx, uint(ly + 1 - int(min(h, 32u))), z), v, uQuadBaseOffset, uQuadCapacity);
+            int topLy = min(ly, 31);
+            int skirtDrop = 6;
+
+            int nbZm = (z > 0u) ? sLocalY[cx][z - 1u] : (ly - skirtDrop);
+            if (topLy > nbZm && nbZm < 31) {
+                int bot = max(nbZm + 1, 0);
+                uint h = uint(clamp(topLy - bot + 1, 1, 32));
+                emitQuadFused(2u, 1u, h, uvec3(cx, uint(bot), z), v, uQuadBaseOffset, uQuadCapacity);
             }
-            int nbZp = (z < 31u) ? sLocalY[cx][z + 1u] : (ly - 1);
-            if (ly > nbZp) {
-                uint h = uint(min(ly - max(nbZp, -1), ly + 1));
-                emitQuadFused(3u, 1u, min(h, 32u), uvec3(cx, uint(ly + 1 - int(min(h, 32u))), z), v, uQuadBaseOffset, uQuadCapacity);
+            int nbZp = (z < 31u) ? sLocalY[cx][z + 1u] : (ly - skirtDrop);
+            if (topLy > nbZp && nbZp < 31) {
+                int bot = max(nbZp + 1, 0);
+                uint h = uint(clamp(topLy - bot + 1, 1, 32));
+                emitQuadFused(3u, 1u, h, uvec3(cx, uint(bot), z), v, uQuadBaseOffset, uQuadCapacity);
             }
-            int nbXm = (cx > 0u) ? sLocalY[cx - 1u][z] : (ly - 1);
-            if (ly > nbXm) {
-                uint h = uint(min(ly - max(nbXm, -1), ly + 1));
-                emitQuadFused(4u, 1u, min(h, 32u), uvec3(cx, uint(ly + 1 - int(min(h, 32u))), z), v, uQuadBaseOffset, uQuadCapacity);
+            int nbXm = (cx > 0u) ? sLocalY[cx - 1u][z] : (ly - skirtDrop);
+            if (topLy > nbXm && nbXm < 31) {
+                int bot = max(nbXm + 1, 0);
+                uint h = uint(clamp(topLy - bot + 1, 1, 32));
+                emitQuadFused(4u, 1u, h, uvec3(cx, uint(bot), z), v, uQuadBaseOffset, uQuadCapacity);
             }
-            int nbXp = (cx < 31u) ? sLocalY[cx + 1u][z] : (ly - 1);
-            if (ly > nbXp) {
-                uint h = uint(min(ly - max(nbXp, -1), ly + 1));
-                emitQuadFused(5u, 1u, min(h, 32u), uvec3(cx, uint(ly + 1 - int(min(h, 32u))), z), v, uQuadBaseOffset, uQuadCapacity);
+            int nbXp = (cx < 31u) ? sLocalY[cx + 1u][z] : (ly - skirtDrop);
+            if (topLy > nbXp && nbXp < 31) {
+                int bot = max(nbXp + 1, 0);
+                uint h = uint(clamp(topLy - bot + 1, 1, 32));
+                emitQuadFused(5u, 1u, h, uvec3(cx, uint(bot), z), v, uQuadBaseOffset, uQuadCapacity);
             }
         }
 
