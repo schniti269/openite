@@ -21,7 +21,7 @@ public final class DebugHudOverlay {
             DimensionWorldgenPipeline.Tier1Backend tier1Backend) {
         Map<BrickProvenance, Integer> hist = octree.getProvenanceHistogram();
         int real = hist.getOrDefault(BrickProvenance.REAL_CACHED, 0);
-        return String.format("[LOD] %s | %s | Bricks: %d (real=%d) | Pending: %d",
+        return String.format("[Openite] %s | %s | Bricks: %d (real=%d) | Pending: %d",
                 backend.name(), tier1Backend.name(), octree.getResidentCount(), real, octree.getPendingCount());
     }
 

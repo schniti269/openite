@@ -1,6 +1,6 @@
 # Agent Technical References & Hardware Constants (`AGENT_REFERENCES.md`)
 
-Curated, verified documentation links, local source inspection commands, and exact hardware limits for implementing `nvidium-lod-seedgen`.
+Curated, verified documentation links, local source inspection commands, and exact hardware limits for implementing **Openite** (`schniti269/openite`).
 **Scope Note:** Do **NOT** reference DirectX 11/12 docs (Bedrock Edition only) or leaked Legacy Console Edition code. Minecraft Java Edition uses **OpenGL 4.6** and (in 26.2+) an optional **Vulkan** backend.
 
 ---

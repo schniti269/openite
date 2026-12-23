@@ -14,7 +14,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
- * Unified 5-slider in-game configuration screen for nvidium-lod-seedgen.
+ * Unified 5-slider in-game configuration screen for Openite.
  * Zero external UI library dependency required (works standalone in any Fabric 26.2 profile).
  */
 public final class LodConfigScreen extends Screen {
@@ -22,7 +22,7 @@ public final class LodConfigScreen extends Screen {
     private final LodEngineConfig config;
 
     public LodConfigScreen(Screen parent) {
-        super(Component.literal("Nvidium-Style LOD SeedGen"));
+        super(Component.literal("Openite"));
         this.parent = parent;
         this.config = LodSeedGenClient.getConfig();
     }
@@ -43,7 +43,7 @@ public final class LodConfigScreen extends Screen {
 
         // 2. Full-Res Nvidium Plateau (R_full)
         addRenderableWidget(new IntSlider(x, y, w, 20, config.rFullChunks, 32, 160,
-                v -> Component.literal("Zone 2 Nvidium Full-Res (R_full): " + v + " chunks"),
+                v -> Component.literal("Zone 2 Full-Res (R_full): " + v + " chunks"),
                 v -> config.rFullChunks = v));
         y += step;
 

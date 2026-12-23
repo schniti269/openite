@@ -1,7 +1,7 @@
-# Architecture: `nvidium-lod-seedgen` (v0.3 Paradigm)
+# Architecture: Openite (`schniti269/openite`, v0.3 Paradigm)
 
 ## 1. Core Architecture: Two Orthogonal Axes
-`nvidium-lod-seedgen` decouples **Worldgen Feature Refinement (Axis A)** from **Geometric Mipmap Compression (Axis B)** so every stage builds strictly on top of the previous stage's exact math — never throwing away work or popping between approximate LODs.
+**Openite** decouples **Worldgen Feature Refinement (Axis A)** from **Geometric Mipmap Compression (Axis B)** so every stage builds strictly on top of the previous stage's exact math — never throwing away work or popping between approximate LODs.
 
 ### Axis A: The 5-Stage Strictly Additive Feature Pipeline
 | Stage | Name | Compute Engine | Output (Strictly Additive) |
@@ -23,7 +23,7 @@
 - **Beyond `R_ram` (`256c .. 65,536c` / `1,048,576` blocks):** Top-down GPU Stages 1–3 coarse fallback fills outer pyramid slots at `5M–17M ch/s`, atomically replaced if the player flies into unbaked territory.
 - **Screen-Space Error (SSE) Selection:** Active mip level switches when 1 voxel projects below `~1.5 px` (naturally increasing mountain/zoom detail) with `4×4` Bayer dithering across transitions.
 
-## 2. Dual Rendering Backend (Nvidium-Style + Iris Shaders)
+## 2. Dual Rendering Backend (Mesh Shaders + Iris Shaders)
 - **Path A (Shaders OFF):** `GL_NV_mesh_shader` (`lod_mesh.mesh` + `lod_mesh.frag`, 16 quads/workgroup, subgroup compaction).
 - **Path B (Iris Shaders ON + AMD/Intel):** Zero-VBO `glMultiDrawElementsIndirect` inside Iris's native `dh_terrain` / `dh_water` pipeline (`IrisDhPipelineBridge`, Reverse-Z `GL_ZERO_TO_ONE`, `12m` near plane + `depthtex0` sky-masking for zero flying gaps).
 

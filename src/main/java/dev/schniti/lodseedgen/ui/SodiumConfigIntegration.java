@@ -14,7 +14,7 @@ import java.nio.file.Path;
 
 /**
  * Native Sodium 0.9.2+mc26.2 Video Settings integration (sodium:config_api_user).
- * Exposes LOD SeedGen directly inside Options -> Video Settings alongside Sodium and Iris.
+ * Exposes Openite directly inside Options -> Video Settings alongside Sodium and Iris.
  */
 public final class SodiumConfigIntegration implements ConfigEntryPoint {
     private static final Path CONFIG_PATH = Path.of("config", "lodseedgen.properties");
@@ -35,9 +35,9 @@ public final class SodiumConfigIntegration implements ConfigEntryPoint {
         };
 
         var mainGroup = builder.createOptionGroup()
-                .setName(Component.literal("LOD Engine & Horizon"))
+                .setName(Component.literal("Openite Engine & Horizon"))
                 .addOption(builder.createBooleanOption(id("enabled"))
-                        .setName(Component.literal("Enable LOD Engine"))
+                        .setName(Component.literal("Enable Openite"))
                         .setTooltip(Component.literal("Master toggle for GPU LOD terrain generation and rendering."))
                         .setDefaultValue(true)
                         .setBinding(v -> LodSeedGenClient.getConfig().enabled = v,
@@ -52,7 +52,7 @@ public final class SodiumConfigIntegration implements ConfigEntryPoint {
                         .setStorageHandler(saveHandler))
                 .addOption(builder.createIntegerOption(id("r_full_chunks"))
                         .setName(Component.literal("Zone 2 Full-Res Plateau (R_full)"))
-                        .setTooltip(Component.literal("Radius in chunks for full-resolution Nvidium hybrid plateau (64c recommended for 8 GB VRAM)."))
+                        .setTooltip(Component.literal("Radius in chunks for full-resolution Zone 2 plateau (64c recommended for 8 GB VRAM)."))
                         .setRange(32, 160, 8)
                         .setDefaultValue(64)
                         .setValueFormatter(v -> Component.literal(v + " chunks"))
@@ -110,12 +110,12 @@ public final class SodiumConfigIntegration implements ConfigEntryPoint {
                         .setStorageHandler(saveHandler));
 
         var page = builder.createOptionPage()
-                .setName(Component.literal("LOD SeedGen"))
+                .setName(Component.literal("Openite"))
                 .addOptionGroup(mainGroup)
                 .addOptionGroup(debugGroup);
 
         builder.registerOwnModOptions()
-                .setName("LOD SeedGen")
+                .setName("Openite")
                 .addPage(page);
     }
 
