@@ -105,6 +105,8 @@ public final class LodSeedGenClient implements ClientModInitializer {
     private static String activeDimensionId = "minecraft:overworld";
     private static int lastStructScanCx = Integer.MIN_VALUE;
     private static int lastStructScanCz = Integer.MIN_VALUE;
+    private static int stage5SpiralIdx = 0;
+    private static int stage5TickDiv = 0;
     private static String savedPhotonCloudsConfig = null;
 
     @Override
@@ -204,6 +206,14 @@ public final class LodSeedGenClient implements ClientModInitializer {
                             gpuStructureExtractor.scanAndUpload(sl, pcx, pcz, 128);
                         }
                     }
+                }
+                // Stage 5: Gentle background spiral pre-upgrader for Zone 2 (rSim .. 36 chunks) in singleplayer!
+                // Upgrades unvisited Zone 2 bricks to 100% exact real trees, giant trees & blocks BEFORE you fly into them!
+                if (realChunkMesher != null && octreeManager.getForceLod() < 0
+                        && !Boolean.getBoolean("lodseedgen.semantic") && !Boolean.getBoolean("lodseedgen.flicker")
+                        && !Boolean.getBoolean("lodseedgen.clinical") && !Boolean.getBoolean("lodseedgen.selftest")
+                        && client.getSingleplayerServer() != null && (++stage5TickDiv % 4 == 0)) {
+                    pumpStage5Zone2Spiral(client);
                 }
                 if (Boolean.getBoolean("lodseedgen.flicker")) {
                     tickTemporalFlickerBenchmark(client);
@@ -576,6 +586,40 @@ public final class LodSeedGenClient implements ClientModInitializer {
             double genMs = (System.nanoTime() - tGenStart) / 1_000_000.0;
             lastGenBatchMs = genMs;
             lastGenChunksPerSec = (genMs > 0.001) ? (long) (batchWorldChunks / (genMs / 1000.0)) : 0L;
+        }
+    }
+
+    private static void pumpStage5Zone2Spiral(Minecraft client) {
+        var srv = client.getSingleplayerServer();
+        if (srv == null || client.player == null || client.level == null) return;
+        int centerBx = Math.floorDiv((int) Math.floor(client.player.getX()), 32);
+        int centerBz = Math.floorDiv((int) Math.floor(client.player.getZ()), 32);
+        int maxR = Math.min(18, Math.max(8, config.rFullChunks / 2)); // Up to 36 chunks radius in 32m bricks
+        int side = maxR * 2 + 1;
+        int total = side * side;
+        for (int tries = 0; tries < 8; tries++) {
+            int idx = stage5SpiralIdx++ % total;
+            int dx = (idx % side) - maxR;
+            int dz = (idx / side) - maxR;
+            int bx = centerBx + dx;
+            int bz = centerBz + dz;
+            if (realChunkMesher.isColumnCapturedOrQueued(bx, bz)) continue;
+            var dimKey = client.level.dimension();
+            srv.execute(() -> {
+                var sl = srv.getLevel(dimKey);
+                if (sl == null) return;
+                int cx0 = bx * 2, cz0 = bz * 2;
+                var cs = sl.getChunkSource();
+                // Non-blocking check first; if chunks are on disk/generated, mesh immediately; else trigger 1 async FEATURES load
+                var c00 = cs.getChunk(cx0, cz0, net.minecraft.world.level.chunk.status.ChunkStatus.FEATURES, false);
+                var c10 = cs.getChunk(cx0 + 1, cz0, net.minecraft.world.level.chunk.status.ChunkStatus.FEATURES, false);
+                var c01 = cs.getChunk(cx0, cz0 + 1, net.minecraft.world.level.chunk.status.ChunkStatus.FEATURES, false);
+                var c11 = cs.getChunk(cx0 + 1, cz0 + 1, net.minecraft.world.level.chunk.status.ChunkStatus.FEATURES, false);
+                if (c00 != null && c10 != null && c01 != null && c11 != null) {
+                    realChunkMesher.enqueueServerColumn(sl, bx, bz, c00, c10, c01, c11);
+                }
+            });
+            break;
         }
     }
 

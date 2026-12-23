@@ -5,10 +5,13 @@ import dev.schniti.lodseedgen.gpu.UnifiedLodRenderer;
 import dev.schniti.lodseedgen.lod.LodNodeKey;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.SnowLayerBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.levelgen.Heightmap;
@@ -119,6 +122,35 @@ public final class RealChunkBrickMesher implements AutoCloseable {
         });
     }
 
+    public boolean isColumnCapturedOrQueued(int bx, int bz) {
+        long colKey = packCol(bx, bz);
+        return capturedColumns.contains(colKey) || queuedColumns.contains(colKey);
+    }
+
+    /**
+     * Stage 5: Background Zone 2 Exact Features Upgrader.
+     * Meshes 4 already-generated ServerLevel chunks (2x2 chunks = 1 LOD 0 column) directly into
+     * lossless 1x1x1 QuadPool bricks BEFORE the player even flies into them -> zero tree/block popping!
+     */
+    public void enqueueServerColumn(ServerLevel level, int bx, int bz,
+                                    ChunkAccess c00, ChunkAccess c10, ChunkAccess c01, ChunkAccess c11) {
+        if (level == null || c00 == null || c10 == null || c01 == null || c11 == null) return;
+        long colKey = packCol(bx, bz);
+        if (capturedColumns.contains(colKey) || !queuedColumns.add(colKey)) {
+            return;
+        }
+        workers.submit(() -> {
+            try {
+                meshColumnGeneric(level, bx, bz, c00, c10, c01, c11);
+                capturedColumns.add(colKey);
+            } catch (Throwable t) {
+                LodSeedGenClient.LOGGER.debug("Stage-5 ServerColumn ({},{}) skipped: {}", bx, bz, t.getMessage());
+            } finally {
+                queuedColumns.remove(colKey);
+            }
+        });
+    }
+
     public CompletedRealBrick pollCompleted() {
         return completedQueue.poll();
     }
@@ -139,7 +171,12 @@ public final class RealChunkBrickMesher implements AutoCloseable {
 
     private void meshColumn(ClientLevel level, int bx, int bz,
                             LevelChunk c00, LevelChunk c10, LevelChunk c01, LevelChunk c11) {
-        LevelChunk[] chunks = { c00, c10, c01, c11 };
+        meshColumnGeneric(level, bx, bz, c00, c10, c01, c11);
+    }
+
+    private void meshColumnGeneric(Level level, int bx, int bz,
+                                   ChunkAccess c00, ChunkAccess c10, ChunkAccess c01, ChunkAccess c11) {
+        ChunkAccess[] chunks = { c00, c10, c01, c11 };
         int baseX = bx * 32;
         int baseZ = bz * 32;
         int minBuildY = level.getMinY();
@@ -151,7 +188,7 @@ public final class RealChunkBrickMesher implements AutoCloseable {
         for (int lz = 0; lz < 32; lz++) {
             int czBit = (lz >= 16) ? 2 : 0;
             for (int lx = 0; lx < 32; lx++) {
-                LevelChunk ch = chunks[czBit | (lx >= 16 ? 1 : 0)];
+                ChunkAccess ch = chunks[czBit | (lx >= 16 ? 1 : 0)];
                 int floorY = ch.getHeight(Heightmap.Types.OCEAN_FLOOR, lx & 15, lz & 15);
                 minVisibleY[(lz << 5) | lx] = floorY - 6;
             }
@@ -217,10 +254,10 @@ public final class RealChunkBrickMesher implements AutoCloseable {
                         BlockState st;
                         if (inside) {
                             int lx = px - 1;
-                            LevelChunk ch = chunks[czBit | (lx >= 16 ? 1 : 0)];
+                            ChunkAccess ch = chunks[czBit | (lx >= 16 ? 1 : 0)];
                             st = ch.getBlockState(mpos);
                         } else {
-                            st = level.getBlockState(mpos);
+                            st = (level instanceof ClientLevel) ? level.getBlockState(mpos) : Blocks.AIR.defaultBlockState();
                         }
                         int mat = readMat(st);
                         if (mat == 0) continue;

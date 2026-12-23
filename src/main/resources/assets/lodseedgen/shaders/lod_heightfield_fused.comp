@@ -366,44 +366,8 @@ void main() {
         } else if (bTopMat == 2u && ((tp < -0.18 && sy > 96.0 + snowNoise) || sy > 152.0 + snowNoise)) {
             matId = 3u;
         } else {
-            matId = bTopMat;
-            // Fast biome-valid surface structure foundation & organic village paths (no artificial gray waffle grid!)
-            int numStamps = min(stampHeader.x, 128);
-            if (numStamps > 0 && sy > seaLevel + 2.0 && sy < 104.0) {
-                for (int si = 0; si < numStamps; si++) {
-                    vec4 pr = stamps[si].posRadius;
-                    vec2 d = worldXZ - pr.xz;
-                    if (dot(d, d) > pr.w * pr.w) continue;
-                    int style = int(stamps[si].meta.y + 0.5);
-                    if (style == 0) {
-                        vec2 cell = floor((d + pr.w) / 13.0);
-                        vec2 local = mod(d + pr.w, 13.0) - 6.5;
-                        float plotH = hash21(cell + stamps[si].meta.z * 97.0, uWorldSeed + 511);
-                        if (plotH > 0.30 && abs(local.x) <= 3.5 && abs(local.y) <= 3.5) {
-                            if (uVoxelStep >= 4) {
-                                finalY = sy + 4.5 + max(0.0, 3.5 - abs(local.x)) * 0.75;
-                                matId = (abs(local.x) <= 2.0) ? 22u : 21u;
-                            } else {
-                                matId = 23u; // Cobblestone house foundation; Phase 3f emits full 3D house!
-                            }
-                            break;
-                        } else if (plotH <= 0.30 && plotH > 0.14 && abs(local.x) <= 3.0 && abs(local.y) <= 2.0) {
-                            matId = 22u; // Village wheat/hay farm plot!
-                            break;
-                        } else if (abs(d.x) <= 1.6 || abs(d.y) <= 1.6) {
-                            // Only two main village crossroad dirt/gravel paths (eliminates artificial checkerboard waffle!)
-                            matId = 10u;
-                            break;
-                        }
-                    } else if (abs(d.x) <= 5.0 && abs(d.y) <= 5.0) {
-                        if (uVoxelStep >= 4) {
-                            finalY = sy + stamps[si].meta.x;
-                        }
-                        matId = (style == 2) ? 5u : 23u;
-                        break;
-                    }
-                }
-            }
+        // Stage 1-3 surface material (Stage 4 real Jigsaw pieces are stamped directly in Phase 3f!)
+        matId = bTopMat;
         }
         int ly = int(floor((finalY - float(uBrickOrigin.y)) * invStep));
         sLocalY[lx][z] = ly;
@@ -664,69 +628,36 @@ void main() {
             }
         }
 
-        // 3f. Complete Multi-Block 3D Village Houses, Towers & Modded Structures (LOD 0 & LOD 1):
-        // Evaluates EVERY occupied house plot center cleanly -> zero empty foundations!
-        int numStamps3f = min(stampHeader.x, 128);
-        if (numStamps3f > 0 && uVoxelStep <= 2 && z == 0u) {
-            for (int si = 0; si < numStamps3f; si++) {
-                vec4 pr = stamps[si].posRadius;
-                // Quick brick AABB reject against stamp radius
-                vec2 brickMin = vec2(uBrickOrigin.xz);
-                vec2 brickMax = brickMin + vec2(float(32 * uVoxelStep));
-                if (pr.x + pr.w < brickMin.x || pr.x - pr.w > brickMax.x
-                        || pr.z + pr.w < brickMin.y || pr.z - pr.w > brickMax.y) {
+        // Stage 4: Exact Real Jigsaw StructurePiece GPU Rasterizer (zero fake village boxes!):
+        // Stamps every real Minecraft + modded StructureStart piece at its exact 3D world BoundingBox!
+        int numPieces = min(stampHeader.x, 4096);
+        if (numPieces > 0 && uVoxelStep <= 4 && z == 0u) {
+            vec3 brickMin = vec3(uBrickOrigin);
+            vec3 brickMax = brickMin + vec3(float(32 * uVoxelStep));
+            for (int si = 0; si < numPieces; si++) {
+                vec4 a = stamps[si].posRadius; // (minX, minY, minZ, maxX)
+                vec4 b = stamps[si].meta;      // (maxY, maxZ, wallMat, roofMat)
+                if (a.w <= brickMin.x || a.x >= brickMax.x
+                        || b.x <= brickMin.y || a.y >= brickMax.y
+                        || b.y <= brickMin.z || a.z >= brickMax.z) {
                     continue;
                 }
-                int style = int(stamps[si].meta.y + 0.5);
-                if (style == 0) {
-                    int nCells = int(ceil((pr.w * 2.0) / 13.0));
-                    for (int czIdx = 0; czIdx < nCells; czIdx++) {
-                        for (int cxIdx = 0; cxIdx < nCells; cxIdx++) {
-                            vec2 cell = vec2(float(cxIdx), float(czIdx));
-                            float plotH = hash21(cell + stamps[si].meta.z * 97.0, uWorldSeed + 511);
-                            if (plotH <= 0.30) continue;
-                            vec2 houseCenter = pr.xz - pr.w + (cell + 0.5) * 13.0;
-                            if (length(houseCenter - pr.xz) > pr.w - 3.0) continue;
-                            int hx = int(floor((houseCenter.x - float(uBrickOrigin.x)) / float(uVoxelStep)));
-                            int hz = int(floor((houseCenter.y - float(uBrickOrigin.z)) / float(uVoxelStep)));
-                            if (hx < 0 || hx > 31 || hz < 0 || hz > 31) continue;
-                            int ly = sLocalY[uint(hx)][uint(hz)];
-                            if (ly < 0 || ly >= 22) continue;
-                            uint v = sTopVoxel[uint(hx)][uint(hz)];
-                            uint skyL = (v >> 16u) & 0xFFu;
-                            uint wallVox = packVoxel(22u, skyL, 0u);
-                            uint roofVox = packVoxel(21u, skyL, 0u);
-                            uint cobVox  = packVoxel(23u, skyL, 0u);
-                            bool isChurch = (plotH > 0.88);
-                            int wX = (uVoxelStep == 1) ? (isChurch ? 5 : (5 + int(plotH > 0.60) * 2)) : 3;
-                            int wZ = (uVoxelStep == 1) ? (isChurch ? 5 : 5) : 3;
-                            int hWall = (uVoxelStep == 1) ? (isChurch ? 7 : 3) : (isChurch ? 4 : 2);
-                            int ox = hx - (wX >> 1);
-                            int oz = hz - (wZ >> 1);
-                            emitBoxClamped(ox, ly + 1, oz, wX, 1, wZ, cobVox, uQuadBaseOffset, uQuadCapacity);
-                            emitBoxClamped(ox, ly + 2, oz, wX, hWall, wZ, isChurch ? cobVox : wallVox, uQuadBaseOffset, uQuadCapacity);
-                            emitBoxClamped(ox, ly + 2 + hWall, oz, wX, 1, wZ, roofVox, uQuadBaseOffset, uQuadCapacity);
-                            if (wX >= 3 && wZ >= 3) {
-                                emitBoxClamped(ox + 1, ly + 3 + hWall, oz + 1, wX - 2, 1, wZ - 2, roofVox, uQuadBaseOffset, uQuadCapacity);
-                            }
-                        }
-                    }
+                int x0 = int(floor((a.x - brickMin.x) * invStep));
+                int y0 = int(floor((a.y - brickMin.y) * invStep));
+                int z0 = int(floor((a.z - brickMin.z) * invStep));
+                int x1 = max(x0 + 1, int(ceil((a.w - brickMin.x) * invStep)));
+                int y1 = max(y0 + 1, int(ceil((b.x - brickMin.y) * invStep)));
+                int z1 = max(z0 + 1, int(ceil((b.y - brickMin.z) * invStep)));
+                uint wallMat = max(1u, uint(b.z + 0.5));
+                uint roofMat = max(1u, uint(b.w + 0.5));
+                uint wallVox = packVoxel(wallMat, 0xF0u, 0u);
+                uint roofVox = packVoxel(roofMat, 0xF0u, 0u);
+                int hTotal = y1 - y0;
+                if (hTotal >= 2) {
+                    emitBoxClamped(x0, y0, z0, x1 - x0, hTotal - 1, z1 - z0, wallVox, uQuadBaseOffset, uQuadCapacity);
+                    emitBoxClamped(x0, y1 - 1, z0, x1 - x0, 1, z1 - z0, roofVox, uQuadBaseOffset, uQuadCapacity);
                 } else {
-                    int hx = int(floor((pr.x - float(uBrickOrigin.x)) / float(uVoxelStep)));
-                    int hz = int(floor((pr.z - float(uBrickOrigin.z)) / float(uVoxelStep)));
-                    if (hx < 0 || hx > 31 || hz < 0 || hz > 31) continue;
-                    int ly = sLocalY[uint(hx)][uint(hz)];
-                    if (ly < 0 || ly >= 22) continue;
-                    uint v = sTopVoxel[uint(hx)][uint(hz)];
-                    uint skyL = (v >> 16u) & 0xFFu;
-                    uint matMain = (style == 2) ? 5u : 23u;
-                    uint matTop  = (style == 2) ? 5u : 21u;
-                    int wSz = (uVoxelStep == 1) ? 7 : 4;
-                    int hBld = min(int(stamps[si].meta.x) / uVoxelStep, 30 - ly);
-                    if (hBld >= 2) {
-                        emitBoxClamped(hx - (wSz >> 1), ly + 1, hz - (wSz >> 1), wSz, hBld - 1, wSz, packVoxel(matMain, skyL, 0u), uQuadBaseOffset, uQuadCapacity);
-                        emitBoxClamped(hx - (wSz >> 1), ly + hBld, hz - (wSz >> 1), wSz, 1, wSz, packVoxel(matTop, skyL, 0u), uQuadBaseOffset, uQuadCapacity);
-                    }
+                    emitBoxClamped(x0, y0, z0, x1 - x0, 1, z1 - z0, roofVox, uQuadBaseOffset, uQuadCapacity);
                 }
             }
         }
