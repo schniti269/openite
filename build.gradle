@@ -1,6 +1,7 @@
 plugins {
     id 'net.fabricmc.fabric-loom' version "${loom_version}"
     id 'maven-publish'
+    id 'com.modrinth.minotaur' version '2.8.7'
 }
 
 version = project.mod_version
@@ -79,5 +80,30 @@ test {
 jar {
     from("LICENSE") {
         rename { "${it}_${project.base.archivesName.get()}" }
+    }
+}
+
+modrinth {
+    token = System.getenv("MODRINTH_TOKEN") ?: ""
+    projectId = "UUhRNzlg"
+    versionNumber = "${project.version}"
+    versionName = "Openite ${project.version} (MC 26.2)"
+    versionType = "alpha"
+    uploadFile = tasks.jar
+    gameVersions = ["26.2"]
+    loaders = ["fabric"]
+    def clFile = rootProject.file("CHANGELOG.md")
+    if (clFile.exists()) {
+        def section = clFile.text.split(/(?m)^## \[/).find { it.startsWith("${project.version}]") }
+        changelog = section ? section.replaceFirst(/^[^\r\n]*\r?\n/, '').trim() : "Openite ${project.version}"
+    } else {
+        changelog = "Openite ${project.version}"
+    }
+    syncBodyFrom = rootProject.file("README.md").text
+    dependencies {
+        required.project "fabric-api"
+        optional.project "sodium"
+        optional.project "iris"
+        optional.project "modmenu"
     }
 }
