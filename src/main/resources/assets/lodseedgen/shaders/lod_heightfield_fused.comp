@@ -435,14 +435,23 @@ void main() {
         uint curVox = sTopVoxel[lx][z];
         uint matId = curVox & 0xFFFFu;
         uint biomeId = (curVox >> 24u) & 0xFFu;
-        // Dynamic SteepCondition using each biome's live SurfaceRule sub-material (dirt, stone, packed ice, terracotta, etc.)!
-        uint bSubMat2b = (biomeHeader.x != 0u) ? biomePalette[min(biomeId, 255u) * 2u + 1u].y : 10u;
+        // Stage 3: Execute FULL compiled Minecraft + Modded SurfaceRules AST natively on GPU!
+        // Replaces all hardcoded snowline/beach/cliff heuristics with the dimension's real SurfaceRules!
         uint defBlk2b  = (biomeHeader.x != 0u && biomeHeader.w > 0u) ? biomeHeader.w : 1u;
+#ifdef HAS_COMPILED_SURFACE_RULES
+        if (matId != 21u && matId != 22u && matId != 23u) {
+            vec2 worldXZ2b = vec2(uBrickOrigin.xz) + vec2(float(lx), float(z)) * float(uVoxelStep);
+            float tp2b = sTemp[lx >> 2u][z >> 2u];
+            matId = evalCompiledSurfaceRule(biomeId, hC, seaLevel, slope, tp2b, worldXZ2b, defBlk2b);
+        }
+#else
+        uint bSubMat2b = (biomeHeader.x != 0u) ? biomePalette[min(biomeId, 255u) * 2u + 1u].y : 10u;
         if (slope > 1.55 && hC > seaLevel + 3.0 && bSubMat2b != 0u && bSubMat2b != matId) {
             if (matId == 3u || matId == 5u || hC > 118.0 || bSubMat2b == defBlk2b) {
                 matId = bSubMat2b;
             }
         }
+#endif
         sTopVoxel[lx][z] = packVoxel(matId, skyL << 4u, biomeId);
     }
     barrier();

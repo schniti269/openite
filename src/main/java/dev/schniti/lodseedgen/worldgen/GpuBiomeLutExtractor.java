@@ -86,6 +86,10 @@ public final class GpuBiomeLutExtractor implements AutoCloseable {
         return liveBiomeIndex.getOrDefault(biome, 0);
     }
 
+    public Map<Biome, Integer> getLiveBiomeIndex() {
+        return liveBiomeIndex;
+    }
+
     public void initGpuBuffer() {
         if (biomeSsboId == 0) {
             biomeSsboId = GL46.glCreateBuffers();

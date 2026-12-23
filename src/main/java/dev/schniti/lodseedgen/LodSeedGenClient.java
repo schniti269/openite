@@ -361,11 +361,11 @@ public final class LodSeedGenClient implements ClientModInitializer {
         if (client.getSingleplayerServer() != null) {
             var serverLevel = client.getSingleplayerServer().overworld();
             activeWorldSeed = serverLevel.getSeed();
-            compileActiveNoiseRouterToGpu(serverLevel);
             if (gpuBiomeExtractor != null) {
                 int dt = activeDimensionId.contains("nether") ? 1 : (activeDimensionId.contains("end") ? 2 : 0);
                 gpuBiomeExtractor.extractAndUpload(serverLevel, dt);
             }
+            compileActiveNoiseRouterToGpu(serverLevel);
             if ("true".equalsIgnoreCase(System.getProperty("lodseedgen.geobench"))) {
                 client.getSingleplayerServer().execute(() -> {
                     dev.schniti.lodseedgen.bench.GeoSurfaceBenchmark.runAll(serverLevel);
@@ -1624,7 +1624,15 @@ public final class LodSeedGenClient implements ClientModInitializer {
         try {
             var compiled = NoiseRouterGlslCompiler.compile(serverLevel);
             gpuNoiseExtractor.uploadNoiseList(compiled.noises(), compiled.seaLevel());
-            if (!computePipeline.recompileTerrainWithRouterGlsl(compiled.glslFunctions())) {
+            String combinedGlsl = compiled.glslFunctions();
+            if (gpuBiomeExtractor != null && gpuBiomeExtractor.hasBiomeLut()) {
+                var sr = dev.schniti.lodseedgen.worldgen.SurfaceRulesGlslCompiler.compile(
+                        serverLevel, gpuBiomeExtractor.getLiveBiomeIndex());
+                if (!sr.glslCode().isEmpty()) {
+                    combinedGlsl = combinedGlsl + "\n" + sr.glslCode();
+                }
+            }
+            if (!computePipeline.recompileTerrainWithRouterGlsl(combinedGlsl)) {
                 gpuNoiseExtractor.extractAndUpload(serverLevel);
             } else {
                 int[] px = {120, 180, 240, 350, 500, 800};
