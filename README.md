@@ -50,6 +50,7 @@ Openite takes a different path: **generate real terrain iteratively on the GPU f
    Standard Minecraft + Sodium handles the chunks immediately around the player (block interactions, mobs, redstone, entities). Right past that border, Openite takes over seamlessly with `depthtex0` sky-masking and `4×4` Bayer dithering — no gaps, no vanilla fog wall.
 2. **First, Generate Real Chunks Additively (The 5 Feature Levels):**
    Instead of throwing away fake distant terrain when you get closer, each stage builds directly on top of the previous stage's exact math:
+<img width="1493" height="640" alt="image" src="https://github.com/user-attachments/assets/59ad48b3-1d45-4ff4-b189-f5ab1c6e0b79" />
 
 | Level | Where It Runs | Component | What It Adds |
 | :--- | :--- | :--- | :--- |
