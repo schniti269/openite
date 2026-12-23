@@ -32,32 +32,51 @@
   <img src="docs/assets/header_architecture.png" alt="v0.3 Two-Axis Architecture" height="44" />
 </p>
 
-Openite replaces fragmented 4-mod LOD stacks with one unified engine built on **two orthogonal axes** — feature generation and spatial resolution are decoupled so detail is added strictly additively without ever throwing away and regenerating terrain:
+Openite replaces fragmented 4-mod LOD stacks with one unified engine built on **two orthogonal axes**: **how much detail a chunk has** (5 additive generation levels) and **how coarsely it is drawn at distance** (bottom-up mipmap pyramid).
 
-### Axis A — 5-Stage Strictly Additive Feature Pipeline
+### How It Works: Generate Once → Simplify for Distance
 
-| Stage | Execution | Implementation | What It Produces |
+1. **Native Rendering Right Around You (Zone 1, `0..R_sim`):**
+   Standard Minecraft + Sodium handles the chunks immediately around the player (block interactions, mobs, redstone, entities). Right past that border, Openite takes over seamlessly with `depthtex0` sky-masking and `4×4` Bayer dithering — no gaps, no vanilla fog wall.
+2. **First, Generate Real Chunks Additively (The 5 Feature Levels):**
+   Instead of throwing away fake distant terrain when you get closer, each stage builds directly on top of the previous stage's exact math:
+
+| Level | Where It Runs | Component | What It Adds |
 | :--- | :--- | :--- | :--- |
-| **1. Terrain Shape** | **GPU** (`GLSL 460`) | `NoiseRouterGlslCompiler` | Compiles Minecraft + modded `NoiseRouter` SSA trees directly into GLSL 460 (`57` live `NormalNoise` channels, `372` octaves, `0` fallback nodes, exact `BlendedNoise` smear). |
-| **2. 6D Climate Biomes** | **GPU** (`L2 SSBO`) | `GpuBiomeLutExtractor` | Extracts a `153 KB` 5D climate LUT (`10T × 10H × 24C × 8E × 8W`) + live `defaultBlock`/`defaultFluid` for all vanilla & modded biomes. |
-| **3. Surface Rules** | **GPU** (`GLSL 460`) | `SurfaceRulesGlslCompiler` | Compiles the full live `NoiseGeneratorSettings.surfaceRule()` AST (`64` branches, `0` unknown rules/conditions) + live `Biome.getHeightAdjustedTemperature()` altitude-lapse snowline (`-0.00125/blk` above `Y=80`). |
-| **4. Real Structures** | **Hybrid CPU → GPU** | `GpuStructureStampExtractor` | Asynchronously runs `Structure.generate()` + `StructureStart.placeInChunk()` into a lightweight virtual `WorldGenLevel`, packing exact real 3D piece block voxels (pitched roofs, walls, windows, foundations) into a `2.16 MB` GPU SSBO (`2,048` pieces, up to `1M` packed `uint16` voxels). |
-| **5. Zone 2 Exact Features** | **Async 4 KB GPU → CPU** | `lod_surface_readback.comp` + `Stage5FeatureDecorator` | Reads back only `4 KB/brick` (`32×32` packed `heightY \| biomeId \| surfaceMatId`) via a persistent coherent mapped ring (`GL_MAP_READ_BIT \| GL_MAP_PERSISTENT_BIT`) fenced with `glFenceSync`. Four background CPU threads run Minecraft's real `VEGETAL_DECORATION` + `TOP_LAYER_MODIFICATION` `PlacedFeature`s (exact vanilla/modded trees, giant trees, flora, snow layers) into a virtual `WorldGenLevel` without recalculating CPU `NoiseChunk` math. |
+| **Stage 1 — Terrain Shape** | **GPU** (`GLSL 460`) | `NoiseRouterGlslCompiler` | Compiles Minecraft + modded `NoiseRouter` SSA trees directly into GLSL 460 (`57` live `NormalNoise` channels, `372` octaves, `0` fallback nodes, exact `BlendedNoise` smear). |
+| **Stage 2 — 6D Climate Biomes** | **GPU** (`L2 SSBO`) | `GpuBiomeLutExtractor` | Evaluates a `153 KB` 5D climate LUT (`10T × 10H × 24C × 8E × 8W`) + live `defaultBlock`/`defaultFluid` for all vanilla & modded biomes. |
+| **Stage 3 — Surface Rules** | **GPU** (`GLSL 460`) | `SurfaceRulesGlslCompiler` | Compiles the full live `NoiseGeneratorSettings.surfaceRule()` AST (`64` branches, `0` unknown rules/conditions) + live `Biome.getHeightAdjustedTemperature()` altitude-lapse snowline (`-0.00125/blk` above `Y=80`). |
+| **Stage 4 — Real Structures** | **Hybrid CPU → GPU** | `GpuStructureStampExtractor` | Asynchronously runs `Structure.generate()` + `StructureStart.placeInChunk()` into a lightweight virtual `WorldGenLevel`, packing exact real 3D piece block voxels (pitched roofs, walls, windows, foundations) into a `2.16 MB` GPU SSBO (`2,048` pieces, up to `1M` packed `uint16` voxels). |
+| **Stage 5 — Exact Zone 2 Features** | **Async 4 KB GPU → CPU** | `lod_surface_readback.comp` + `Stage5FeatureDecorator` | Reads back only `4 KB/brick` (`32×32` packed `heightY \| biomeId \| surfaceMatId`) via a persistent coherent mapped ring (`glFenceSync`, zero Render-thread stall). Background CPU threads run Minecraft's real `VEGETAL_DECORATION` + `TOP_LAYER_MODIFICATION` `PlacedFeature`s (exact vanilla/modded trees, giant trees, flora, snow layers) into a virtual `WorldGenLevel` without recalculating CPU `NoiseChunk` math. |
 
-### Axis B — Sparse Virtual Mipmap Pyramid & Memory Hierarchy
+3. **Then, Simplify Bottom-Up for Distance (Sparse Virtual Mipmap Pyramid):**
+   Drawing full `1×1` blocks 10 km away wastes VRAM and causes shimmering sub-pixel overdraw — you can't see individual blocks at that distance anyway. Openite generates real `1×1` chunks **once** into off-heap System RAM, then simplifies them bottom-up on the GPU:
+   - **Occupancy-Weighted Mip-Pooling (`mip_downsample.comp`):** Pools `2×2×2` blocks from real `LOD 0` bricks into `LOD 1`, `LOD 2`, and `LOD 3`. Solid surface, leaf, and roof blocks beat air whenever occupancy `>= 25%` (`2+` of `8` child voxels), so trees, roofs, and mountain ridges keep their exact world positions, silhouettes, and colors instead of dissolving or popping as you move.
+   - **Three-Tier Memory Hierarchy:**
+     - **Tier A — VRAM L1 Render Cache (`<= 2,200 MB` hard cap):** Holds only currently visible meshed **64-bit packed quads** (`8 bytes/quad`, `2 KB` pages in `GpuPagedQuadAllocator`).
+     - **Tier B — Off-Heap System RAM (`RamMipmapPyramidStore`):** Java 25 `MemorySegment` (`Arena.ofShared()`, zero GC pauses, `512 MB` default / scalable to `2–4 GB`, `R_ram = 256c`) storing real `1×1` `32³` bricks (Stages 1–5 + visited real chunks from `RealChunkBrickMesher`) and their mip parents.
+     - **Tier C — NVMe Disk Cache (`ZstdDeltaBrickStore`):** Persists evicted chunks and `PLAYER_MODIFIED` edits across sessions.
+   - **Far Horizon Beyond `R_ram` (`R_ram .. 65,536c`):** Beyond the RAM cache radius, GPU Stages 1–3 directly fill coarse horizon slots out to **1,048,576 blocks**; as you fly into new territory, real `1×1` chunks enter Tier B RAM, mip-pool upward, and atomically replace the coarse slots.
 
-- **Tier A — VRAM L1 Render Cache (`<= 2,200 MB` hard cap):** Holds only currently visible meshed **64-bit packed quads** (`8 bytes/quad`, `2 KB` pages in `GpuPagedQuadAllocator`) + `BrickMetaTable`.
-- **Tier B — Off-Heap System RAM (`RamMipmapPyramidStore`):** Java 25 `MemorySegment` (`Arena.ofShared()`, zero GC pressure, `512 MB` default / scalable to `2–4 GB`, `R_ram = 256c`) storing real `1×1` `32³` surface bricks (Stages 1–5 + visited real chunks from `RealChunkBrickMesher`) and their downsampled parents.
-- **Tier C — NVMe Disk Cache (`ZstdDeltaBrickStore`):** Persists evicted chunks and `PLAYER_MODIFIED` deltas across sessions.
-- **Zero-Stall PCIe Streaming (`PersistentStagingRing`):** `4 MB` (`32 × 128 KB`) persistent coherent mapped ring buffer (`GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT`, fenced per slot with `glFenceSync`) streaming bricks from Tier B RAM to GPU SSBOs with zero synchronous `glBufferSubData` stalls.
-- **Occupancy-Weighted Bottom-Up GPU Mip-Pooling (`mip_downsample.comp`):** Inside `R_ram`, `LOD 1..3` are pooled `2×2×2` bottom-up from real `LOD 0` bricks rather than re-sampling coarse noise independently. Non-air surface/leaf/roof blocks win whenever occupancy `>= 25%` (`2+` of `8` child voxels), preserving exact tree positions, silhouettes, and colors across `LOD 0 ↔ LOD 1` transitions. Beyond `R_ram`, top-down GPU Stages 1–3 fill coarse horizon slots out to `65,536c` (`1,048,576` blocks).
-- **Screen-Space Error (SSE) Selection & Dithering:** Ring reach scales dynamically from live viewport height & vertical FOV (`<= 1.5 px` projected voxel error), paired with `4×4` ordered Bayer dithering and `ChunkHandoffMask` / `depthtex0` sky-masking for gap-free Zone 1 ↔ Zone 2 transitions.
+### Visual Example: Stage 5 `LOD 0` (`1×1`) → Bottom-Up Pooled `LOD 1` (`2×2`)
 
-### Universal Block Atlas & Dual Render Backends
+Every tree and surface feature placed by Stage 5 (`LOD 0`) pools directly into `LOD 1` at the exact same world coordinates with zero popping:
 
-- **Zero-Whitelist Dynamic Block Registry (`DefaultBlockColorBakery`):** Automatically bakes all live vanilla & modded blocks from `BuiltInRegistries.BLOCK` (up to `4,096` materials) using live `blocks.png` atlas sprites, `MapColor`, light emission, translucency, and biome tint flags — works with any resource pack or worldgen mod.
-- **Path A (Shaders OFF, NVIDIA):** Hardware `GL_NV_mesh_shader` (`lod_mesh.mesh` / `lod_mesh.frag`).
-- **Path B (Iris Shaders ON + AMD/Intel):** Zero-VBO `glMultiDrawElementsIndirect` hooked natively into Iris's `dh_terrain` and `dh_water` G-Buffer passes (`IrisDhPipelineBridge`) with Minecraft 26.2 Reverse-Z (`GL_ZERO_TO_ONE`) depth parity, live Photon biome tint sync, and automatic vanilla border-fog suppression (`AtmosphericFogMixin`).
+| Biome | `LOD 0` (`1×1` Stage 5 Real Features) | `LOD 1` (`2×2` Bottom-Up `mip_downsample.comp`) |
+| :--- | :---: | :---: |
+| **Forest** | ![Forest LOD 0](docs/benchmarks/v03_phase4/sem_SunlitForest_close_lod0.png) | ![Forest LOD 1](docs/benchmarks/v03_phase4/sem_SunlitForest_close_lod1.png) |
+| **Alpine Peak** | ![Alpine LOD 0](docs/benchmarks/v03_phase4/sem_SunlitAlpine_close_lod0.png) | ![Alpine LOD 1](docs/benchmarks/v03_phase4/sem_SunlitAlpine_close_lod1.png) |
+
+### How Openite Keeps 170+ FPS (and Saves Even More FPS)
+
+- **Screen-Space Error (SSE) Mip Selection:** Each ring's reach scales from your live viewport height & FOV so a voxel switches to the next mip level once it projects below `~1.5` screen pixels — spending geometry only where your eye can actually see it (and automatically upgrading distant mountains when you zoom in).
+- **GPU Frustum + Hi-Z Occlusion Culling (`lod_cull.comp`):** Culls off-screen and mountain-occluded bricks on the GPU before emitting a single indirect draw call (`0.09 ms` total LOD draw time).
+- **Zero-Stall PCIe Streaming (`PersistentStagingRing`):** Streams bricks from off-heap RAM to GPU SSBOs over a `4 MB` persistent coherent mapped ring (`GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT` + `glFenceSync`) with zero synchronous `glBufferSubData` stalls.
+- **Lower Vanilla Render Distance = Free FPS Boost:** Because Openite seamlessly renders everything past Zone 1 with native Iris/Photon shading, you can lower Minecraft's vanilla **Render Distance** down to `6–10` chunks. That dramatically reduces Sodium chunk-build and Iris shadow-map geometry work — often giving **higher FPS with a 1,048,576-block Openite horizon than vanilla at 16 chunks**.
+- **Universal Block Atlas & Dual Render Backends:**
+  - `DefaultBlockColorBakery` dynamically bakes all live vanilla & modded blocks from `BuiltInRegistries.BLOCK` (up to `4,096` materials) from `blocks.png`.
+  - **Path A (Shaders OFF, NVIDIA):** Hardware `GL_NV_mesh_shader`.
+  - **Path B (Iris Shaders ON + AMD/Intel):** Zero-VBO `glMultiDrawElementsIndirect` hooked natively into Iris's `dh_terrain` and `dh_water` G-Buffer passes with Minecraft 26.2 Reverse-Z (`GL_ZERO_TO_ONE`) depth parity and automatic vanilla border-fog removal (`AtmosphericFogMixin`).
 
 ---
 
