@@ -83,6 +83,28 @@ jar {
     }
 }
 
+
+// Modrinth stretches <img> when only height (or both) is set, so convert to a single explicit width that preserves aspect ratio.
+def modrinthBody() {
+    def raw = "https://raw.githubusercontent.com/schniti269/openite/main/"
+    def text = rootProject.file("README.md").text
+    text = text.replaceAll(/(src="|\]\()(docs\/[^"\)]+)/, '$1' + raw + '$2')
+    return text.replaceAll(/<img\b[^>]*>/) { String tag ->
+        def src = (tag =~ /src="([^"]+)"/)[0][1]
+        def w = (tag =~ /\swidth="(\d+)"/)
+        def h = (tag =~ /\sheight="(\d+)"/)
+        def local = src.startsWith(raw) ? rootProject.file(src.substring(raw.length())) : null
+        int tw = w.find() ? Math.min(w.group(1) as int, 800) : 0
+        if (!w.reset().find() && h.find() && local != null && local.exists()) {
+            def img = javax.imageio.ImageIO.read(local)
+            tw = Math.round((h.group(1) as int) * img.width / (float) img.height)
+        } else if (w.reset().find() && h.reset().find()) {
+            tw = Math.min(w.group(1) as int, 800)
+        }
+        def t = tag.replaceAll(/\s(width|height)="\d+"/, '')
+        return tw > 0 ? t.replaceFirst(/<img/, "<img width=\"${tw}\"") : t
+    }
+}
 modrinth {
     token = System.getenv("MODRINTH_TOKEN") ?: ""
     projectId = "UUhRNzlg"
@@ -99,7 +121,7 @@ modrinth {
     } else {
         changelog = "Openite ${project.version}"
     }
-    syncBodyFrom = rootProject.file("README.md").text.replaceAll(/(src="|\]\()(docs\/[^"\)]+)/, '$1https://raw.githubusercontent.com/schniti269/openite/main/$2')
+    syncBodyFrom = modrinthBody()
     dependencies {
         required.project "fabric-api"
         optional.project "sodium"
