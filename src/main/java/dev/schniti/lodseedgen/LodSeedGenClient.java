@@ -220,7 +220,9 @@ public final class LodSeedGenClient implements ClientModInitializer {
                         && client.getSingleplayerServer() != null && (++stage5TickDiv % 4 == 0)) {
                     pumpStage5Zone2Spiral(client);
                 }
-                if (Boolean.getBoolean("lodseedgen.flicker")) {
+                if (Boolean.getBoolean("lodseedgen.democlip")) {
+                    tickDemoClipCapture(client);
+                } else if (Boolean.getBoolean("lodseedgen.flicker")) {
                     tickTemporalFlickerBenchmark(client);
                 } else if (Boolean.getBoolean("lodseedgen.semantic")) {
                     tickSemanticBenchmark(client);
@@ -1500,6 +1502,73 @@ public final class LodSeedGenClient implements ClientModInitializer {
                     String.format("%.1f", 100.0 * realTrees / totalCols));
         } catch (Throwable t) {
             LOGGER.warn("[lodseedgen-clinical] ChunkLoss evaluation failed: {}", t.getMessage());
+        }
+    }
+
+    private static int demoClipTick = 0;
+    private static int demoClipFrame = 0;
+
+    /**
+     * Cinematic README demo clip capture (-PdemoClip=true):
+     * Clears the LOD pyramid once shaders are warm and records 90 sequential frames of Openite generating
+     * the 1,048,576-block horizon piece-by-piece in real time with Photon volumetric clouds ON.
+     */
+    private static void tickDemoClipCapture(Minecraft client) {
+        var p = client.player;
+        if (p == null) return;
+        demoClipTick++;
+        p.setNoGravity(true);
+        p.setDeltaMovement(0.0, 0.0, 0.0);
+        showHud = false;
+        client.options.fov().set(75);
+        client.options.renderDistance().set(10);
+
+        float panYaw = 96.0f + Math.min(demoClipFrame, 90) * 0.22f;
+        p.setPos(3200.0, 295.0, 1480.0);
+        p.setYRot(panYaw);
+        p.setXRot(15.0f);
+
+        if (demoClipTick == 1) {
+            try {
+                java.nio.file.Path dir = java.nio.file.Path.of("demo_frames");
+                java.nio.file.Files.createDirectories(dir);
+            } catch (Throwable ignored) {}
+            if (client.getSingleplayerServer() != null && client.level != null) {
+                var srv = client.getSingleplayerServer();
+                var dim = client.level.dimension();
+                srv.execute(() -> {
+                    var sl = srv.getLevel(dim);
+                    if (sl != null) {
+                        sl.getGameRules().set(net.minecraft.world.level.gamerules.GameRules.ADVANCE_TIME, false, srv);
+                        sl.getGameRules().set(net.minecraft.world.level.gamerules.GameRules.ADVANCE_WEATHER, false, srv);
+                        var sp = srv.getPlayerList().getPlayer(p.getUUID());
+                        if (sp != null) {
+                            sp.setGameMode(net.minecraft.world.level.GameType.SPECTATOR);
+                            sp.teleportTo(3200.0, 295.0, 1480.0);
+                        }
+                    }
+                });
+            }
+            config.enabled = true;
+            config.rMaxChunks = 65536;
+            setDebugMode(0);
+            dev.schniti.lodseedgen.render.IrisDhPipelineBridge.clearClinicalClipBox();
+            dev.schniti.lodseedgen.render.IrisDhPipelineBridge.setRenderSuppressedForReference(false);
+        }
+        // Reset octree right as recording begins so the clip captures live piece-by-piece continent resolution!
+        if (demoClipTick == 25) {
+            octreeManager.clear();
+            if (brickMetaTable != null) brickMetaTable.resetCount();
+            octreeManager.setForceLod(-1);
+            if (hiZCullingPipeline != null) hiZCullingPipeline.setForceLod(-1);
+        }
+        if (demoClipTick >= 26 && demoClipFrame < 90 && pendingScreenshotName == null) {
+            pendingScreenshotName = String.format("demo_frames/frame_%04d.png", demoClipFrame++);
+        }
+        if (demoClipFrame >= 90 && pendingScreenshotName == null) {
+            LOGGER.info("[Openite-DemoClip] Captured 90 cinematic frames -> run/demo_frames/");
+            showHud = true;
+            client.stop();
         }
     }
 

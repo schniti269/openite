@@ -26,6 +26,12 @@
 - **1,048,576-Block View Distance at 173 FPS:** Renders out to 65,536 chunks in **0.09 ms** LOD draw time while staying strictly under a **2,200 MB VRAM budget** (safe for 8 GB GPUs with Photon shaders enabled).
 - **Zero Pre-Gen Wait:** Join a brand-new world and watch continents 100+ km away resolve in seconds.
 
+<p align="center">
+  <img src="docs/assets/openite_demo.gif" alt="Openite live GPU piece-by-piece 1,048,576-block horizon generation with Photon shaders" width="720" />
+  <br />
+  <em>Live GPU world generation resolving out to a 1,048,576-block horizon in real time (Minecraft 26.2 + Sodium + Iris/Photon + Tectonic, RTX 4070 Laptop GPU).</em>
+</p>
+
 ---
 
 <p align="left">

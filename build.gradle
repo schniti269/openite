@@ -23,6 +23,8 @@ loom {
                     vmArg "-Dlodseedgen.semantic=true"
                 } else if (project.hasProperty("clinicalBench")) {
                     vmArg "-Dlodseedgen.clinical=true"
+                } else if (project.hasProperty("demoClip")) {
+                    vmArg "-Dlodseedgen.democlip=true"
                 } else if (project.hasProperty("selftest")) {
                     vmArg "-Dlodseedgen.selftest=true"
                 }
