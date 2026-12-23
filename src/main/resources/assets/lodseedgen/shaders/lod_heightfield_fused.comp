@@ -48,15 +48,30 @@ layout(std430, binding = 4) readonly buffer FusedBatchBuffer {
     FusedBrickDesc batchDescs[];
 };
 
-struct GpuStructureStamp {
-    vec4 posRadius; // x=worldX, y=baseY, z=worldZ, w=radius
-    vec4 meta;      // x=height, y=styleId, z=hash, w=pad
+struct GpuBakedPiece {
+    ivec4 originAndSize; // x=minX, y=minY, z=minZ, w=sizeX | (sizeY<<8) | (sizeZ<<16)
+    ivec4 voxelMeta;     // x=voxelOffset, y=maxX, z=maxY, w=maxZ
 };
 
 layout(std430, binding = 5) readonly buffer StructureStampBuffer {
-    ivec4 stampHeader;
-    GpuStructureStamp stamps[];
+    ivec4 stampHeader; // x=numPieces, y=totalVoxels, z=numStarts, w=0
+    GpuBakedPiece pieces[2048];
+    uint voxelWords[];
 };
+
+uint fetchBakedStructureMat(int pi, int wx, int wy, int wz) {
+    ivec4 os = pieces[pi].originAndSize;
+    ivec4 vm = pieces[pi].voxelMeta;
+    if (wx < os.x || wx >= vm.y || wy < os.y || wy >= vm.z || wz < os.z || wz >= vm.w) return 0u;
+    int sx = os.w & 0xFF;
+    int sy = (os.w >> 8) & 0xFF;
+    int dx = wx - os.x;
+    int dy = wy - os.y;
+    int dz = wz - os.z;
+    int vIdx = vm.x + (dz * sy + dy) * sx + dx;
+    uint word = voxelWords[vIdx >> 1];
+    return ((vIdx & 1) == 0) ? (word & 0xFFFFu) : (word >> 16);
+}
 
 layout(std430, binding = 6) readonly buffer BiomeLutBuffer {
     uvec4 biomeHeader;       // x=hasBiomeLut, y=biomeCount, z=defaultFluidMat, w=defaultBlockMat
@@ -628,36 +643,34 @@ void main() {
             }
         }
 
-        // Stage 4: Exact Real Jigsaw StructurePiece GPU Rasterizer (zero fake village boxes!):
-        // Stamps every real Minecraft + modded StructureStart piece at its exact 3D world BoundingBox!
-        int numPieces = min(stampHeader.x, 4096);
-        if (numPieces > 0 && uVoxelStep <= 4 && z == 0u) {
-            vec3 brickMin = vec3(uBrickOrigin);
-            vec3 brickMax = brickMin + vec3(float(32 * uVoxelStep));
+        // Stage 4: Real Baked StructureStart Voxel Template GPU Rasterizer (exact walls, pitched roofs, windows & doors!)
+        int numPieces = min(stampHeader.x, 2048);
+        if (numPieces > 0 && uVoxelStep <= 4) {
+            int colWx = uBrickOrigin.x + int(cx) * uVoxelStep + (uVoxelStep >> 1);
+            int colWz = uBrickOrigin.z + int(cz) * uVoxelStep + (uVoxelStep >> 1);
             for (int si = 0; si < numPieces; si++) {
-                vec4 a = stamps[si].posRadius; // (minX, minY, minZ, maxX)
-                vec4 b = stamps[si].meta;      // (maxY, maxZ, wallMat, roofMat)
-                if (a.w <= brickMin.x || a.x >= brickMax.x
-                        || b.x <= brickMin.y || a.y >= brickMax.y
-                        || b.y <= brickMin.z || a.z >= brickMax.z) {
-                    continue;
-                }
-                int x0 = int(floor((a.x - brickMin.x) * invStep));
-                int y0 = int(floor((a.y - brickMin.y) * invStep));
-                int z0 = int(floor((a.z - brickMin.z) * invStep));
-                int x1 = max(x0 + 1, int(ceil((a.w - brickMin.x) * invStep)));
-                int y1 = max(y0 + 1, int(ceil((b.x - brickMin.y) * invStep)));
-                int z1 = max(z0 + 1, int(ceil((b.y - brickMin.z) * invStep)));
-                uint wallMat = max(1u, uint(b.z + 0.5));
-                uint roofMat = max(1u, uint(b.w + 0.5));
-                uint wallVox = packVoxel(wallMat, 0xF0u, 0u);
-                uint roofVox = packVoxel(roofMat, 0xF0u, 0u);
-                int hTotal = y1 - y0;
-                if (hTotal >= 2) {
-                    emitBoxClamped(x0, y0, z0, x1 - x0, hTotal - 1, z1 - z0, wallVox, uQuadBaseOffset, uQuadCapacity);
-                    emitBoxClamped(x0, y1 - 1, z0, x1 - x0, 1, z1 - z0, roofVox, uQuadBaseOffset, uQuadCapacity);
-                } else {
-                    emitBoxClamped(x0, y0, z0, x1 - x0, 1, z1 - z0, roofVox, uQuadBaseOffset, uQuadCapacity);
+                ivec4 os = pieces[si].originAndSize;
+                ivec4 vm = pieces[si].voxelMeta;
+                if (colWx < os.x || colWx >= vm.y || colWz < os.z || colWz >= vm.w) continue;
+                int yStart = max(os.y, uBrickOrigin.y);
+                int yEnd = min(vm.z, uBrickOrigin.y + 32 * uVoxelStep);
+                for (int wy = yStart; wy < yEnd; wy += uVoxelStep) {
+                    uint sm = fetchBakedStructureMat(si, colWx, wy, colWz);
+                    if (sm == 0u) continue;
+                    int sly = (wy - uBrickOrigin.y) / uVoxelStep;
+                    if (sly < 0 || sly >= 32) continue;
+                    uint sVox = packVoxel(sm, 0xF0u, 0u);
+                    // Emit exposed faces of this real structure block (top + 4 sides when neighbor is air)
+                    if (fetchBakedStructureMat(si, colWx, wy + uVoxelStep, colWz) == 0u)
+                        emitQuadFused(0u, 1u, 1u, uvec3(cx, uint(sly), cz), sVox, uQuadBaseOffset, uQuadCapacity);
+                    if (fetchBakedStructureMat(si, colWx + uVoxelStep, wy, colWz) == 0u)
+                        emitQuadFused(2u, 1u, 1u, uvec3(cx, uint(sly), cz), sVox, uQuadBaseOffset, uQuadCapacity);
+                    if (fetchBakedStructureMat(si, colWx - uVoxelStep, wy, colWz) == 0u)
+                        emitQuadFused(3u, 1u, 1u, uvec3(cx, uint(sly), cz), sVox, uQuadBaseOffset, uQuadCapacity);
+                    if (fetchBakedStructureMat(si, colWx, wy, colWz + uVoxelStep) == 0u)
+                        emitQuadFused(4u, 1u, 1u, uvec3(cx, uint(sly), cz), sVox, uQuadBaseOffset, uQuadCapacity);
+                    if (fetchBakedStructureMat(si, colWx, wy, colWz - uVoxelStep) == 0u)
+                        emitQuadFused(5u, 1u, 1u, uvec3(cx, uint(sly), cz), sVox, uQuadBaseOffset, uQuadCapacity);
                 }
             }
         }

@@ -33,15 +33,30 @@ layout(std430, binding = 1) readonly buffer RealNoiseBuffer {
     GpuNoiseOctave octaves[];
 };
 
-struct GpuStructureStamp {
-    vec4 posRadius; // x=worldX, y=baseY, z=worldZ, w=radius
-    vec4 meta;      // x=height, y=styleId (0=village,1=tower,2=temple,3=stone_ruin), z=hash, w=pad
+struct GpuBakedPiece {
+    ivec4 originAndSize; // x=minX, y=minY, z=minZ, w=sizeX | (sizeY<<8) | (sizeZ<<16)
+    ivec4 voxelMeta;     // x=voxelOffset, y=maxX, z=maxY, w=maxZ
 };
 
 layout(std430, binding = 2) readonly buffer StructureStampBuffer {
-    ivec4 stampHeader; // x=count
-    GpuStructureStamp stamps[];
+    ivec4 stampHeader; // x=numPieces, y=totalVoxels, z=numStarts, w=0
+    GpuBakedPiece pieces[2048];
+    uint voxelWords[];
 };
+
+uint fetchBakedStructureMat(int pi, int wx, int wy, int wz) {
+    ivec4 os = pieces[pi].originAndSize;
+    ivec4 vm = pieces[pi].voxelMeta;
+    if (wx < os.x || wx >= vm.y || wy < os.y || wy >= vm.z || wz < os.z || wz >= vm.w) return 0u;
+    int sx = os.w & 0xFF;
+    int sy = (os.w >> 8) & 0xFF;
+    int dx = wx - os.x;
+    int dy = wy - os.y;
+    int dz = wz - os.z;
+    int vIdx = vm.x + (dz * sy + dy) * sx + dx;
+    uint word = voxelWords[vIdx >> 1];
+    return ((vIdx & 1) == 0) ? (word & 0xFFFFu) : (word >> 16);
+}
 
 // Per-scratch-slot 16+16 tile occupancy bitmask (bits 0..15 = active surface tiles, bits 16..31 = solid underground tiles)
 layout(std430, binding = 3) buffer BrickFlagsBuffer {
@@ -373,65 +388,18 @@ void main() {
         endShape = (dist < 160.0) ? (1.0 - dist / 160.0) : (islandNoise - 0.18);
     }
 
-    // Mod-agnostic Tier 2 GPU Structure Stamping (villages, towers, temples & modded structures!)
-    float structBaseY = -1000.0;
-    float structTopY = -1000.0;
-    uint structWallMat = 0u;
-    uint structRoofMat = 0u;
-    bool inStructure = false;
-    int numStamps = min(stampHeader.x, 1024);
-    if (uDimensionType == 0 && numStamps > 0 && surfaceY > seaLevel + 2.0 && surfaceY < 98.0) {
-        for (int si = 0; si < numStamps; si++) {
-            vec4 pr = stamps[si].posRadius;
-            vec2 d = worldXZ - pr.xz;
-            if (abs(d.x) > pr.w || abs(d.y) > pr.w) continue;
-            int style = int(stamps[si].meta.y + 0.5);
-            float sh = stamps[si].meta.x;
-            if (style == 0) {
-                // Village: deterministic cluster of 4-5 gabled timber/cobblestone houses around center
-                vec2 cell = floor((d + pr.w) / 11.0);
-                vec2 local = mod(d + pr.w, 11.0) - 5.5;
-                float ch = hash21(cell + stamps[si].meta.z * 97.0, uWorldSeed + 511);
-                if (ch > 0.35 && abs(local.x) <= 3.5 && abs(local.y) <= 3.5) {
-                    inStructure = true;
-                    structBaseY = surfaceY;
-                    float roofSlope = max(0.0, 3.5 - abs(local.x)) * 0.75;
-                    structTopY = surfaceY + 4.5 + roofSlope;
-                    structWallMat = (abs(local.x) > 2.6 || abs(local.y) > 2.6) ? 21u : 22u;
-                    structRoofMat = 21u;
-                    break;
-                }
-            } else if (style == 1) {
-                // Outpost / Watchtower / Castle
-                if (abs(d.x) <= 4.5 && abs(d.y) <= 4.5) {
-                    inStructure = true;
-                    structBaseY = surfaceY;
-                    structTopY = surfaceY + sh;
-                    structWallMat = 23u;
-                    structRoofMat = 21u;
-                    break;
-                }
-            } else if (style == 2) {
-                // Desert pyramid / temple
-                float md = max(abs(d.x), abs(d.y));
-                if (md <= pr.w) {
-                    inStructure = true;
-                    structBaseY = surfaceY;
-                    structTopY = surfaceY + max(2.0, (1.0 - md / pr.w) * sh);
-                    structWallMat = 5u;
-                    structRoofMat = 19u;
-                    break;
-                }
-            } else {
-                // Generic modded surface structure
-                if (abs(d.x) <= 5.0 && abs(d.y) <= 5.0) {
-                    inStructure = true;
-                    structBaseY = surfaceY;
-                    structTopY = surfaceY + sh;
-                    structWallMat = 23u;
-                    structRoofMat = 22u;
-                    break;
-                }
+    // Stage 4: Exact Real Baked StructureStart Piece Voxel Lookup (zero fake placeholder boxes!)
+    int numPieces = min(stampHeader.x, 2048);
+    int matchedPieceIdx = -1;
+    if (numPieces > 0) {
+        int colX = int(worldXZ.x);
+        int colZ = int(worldXZ.y);
+        for (int si = 0; si < numPieces; si++) {
+            ivec4 os = pieces[si].originAndSize;
+            ivec4 vm = pieces[si].voxelMeta;
+            if (colX >= os.x && colX < vm.y && colZ >= os.z && colZ < vm.w) {
+                matchedPieceIdx = si;
+                break;
             }
         }
     }
@@ -457,6 +425,7 @@ void main() {
         sTileMaxY = -100000;
     }
     barrier();
+    float structTopY = (matchedPieceIdx >= 0) ? float(pieces[matchedPieceIdx].voxelMeta.z) : -1000.0;
     float colMaxY = max(surfaceY, max(seaLevel, max(canopyMaxY, max(trunkTopY, max(kelpTopY, structTopY)))));
     atomicMin(sTileMinY, int(floor(surfaceY)));
     atomicMax(sTileMaxY, int(ceil(colMaxY)));
@@ -507,9 +476,9 @@ void main() {
             }
             biomeId = 20u;
         } else {
-            if (inStructure && wy > structBaseY && wy <= structTopY) {
-                bool isRoof = wy >= structTopY - max(1.5, float(uVoxelStep));
-                matId = isRoof ? structRoofMat : structWallMat;
+            uint structMat = (matchedPieceIdx >= 0) ? fetchBakedStructureMat(matchedPieceIdx, int(worldXZ.x), int(wy), int(worldXZ.y)) : 0u;
+            if (structMat > 0u) {
+                matId = structMat;
                 light = 0xF0u;
             } else if (wy <= surfaceY) {
                 // Soften canopy ground shadow (12u) so trees don't stamp harsh black rectangles on grass!

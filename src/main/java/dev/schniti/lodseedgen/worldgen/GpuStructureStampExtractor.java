@@ -1,19 +1,28 @@
 package dev.schniti.lodseedgen.worldgen;
 
 import dev.schniti.lodseedgen.LodSeedGenClient;
+import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.WorldGenLevel;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkGeneratorStructureState;
 import net.minecraft.world.level.levelgen.DensityFunction;
+import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.level.levelgen.WorldgenRandom;
+import net.minecraft.world.level.levelgen.XoroshiroRandomSource;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.levelgen.structure.Structure;
-import net.minecraft.world.level.levelgen.structure.StructurePiece;
 import net.minecraft.world.level.levelgen.structure.StructureSet;
 import net.minecraft.world.level.levelgen.structure.StructureStart;
 import net.minecraft.world.level.levelgen.structure.placement.StructurePlacement;
+import net.minecraft.world.level.material.Fluids;
 import org.lwjgl.opengl.GL46;
 
+import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
@@ -24,28 +33,39 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Stage 4 of the v0.3 5-Stage Progressive Refinement Pipeline (Hybrid CPU Template -> GPU Rasterizer):
+ * Stage 4 of the v0.3 5-Stage Progressive Refinement Pipeline (Hybrid CPU Template -> GPU Voxel Rasterizer):
  *
- * Asynchronously scans ALL registered vanilla & modded StructureSets around the player on a background daemon
- * thread (zero Render-thread stall!), invokes Minecraft's real Structure.generate() to assemble exact Jigsaw
- * StructurePieces (villages, houses, churches, outposts, temples, modded buildings), and queues the finished
- * 128 KB GPU SSBO (binding = 5) for 1-microsecond upload on the Render thread via pollPendingUpload().
+ * Clean-room MIT implementation:
+ *  1. Scans ALL registered vanilla & modded StructureSets around the player on a background daemon thread
+ *     (zero Render-thread stall).
+ *  2. Invokes Minecraft's real Structure.generate() and places each real StructureStart into a lightweight
+ *     virtual WorldGenLevel (via start.placeInChunk) to capture EVERY real block (walls, pitched stair roofs,
+ *     glass windows, doors, torches, foundations, modded blocks) mapped to our universal live BlockRegistry IDs.
+ *  3. Packs baked 3D piece voxel templates into a compact 2.16 MB GPU SSBO:
+ *       - ivec4 stampHeader (x=numPieces, y=totalVoxels, z=numStarts, w=0)
+ *       - GpuBakedPiece[2048] (minX, minY, minZ, packedSize | voxelOffset, maxX, maxY, maxZ)
+ *       - uint voxelWords[524288] (2 x uint16 real material IDs per uint, 1,048,576 voxels max)
  */
 public final class GpuStructureStampExtractor implements AutoCloseable {
-    public static final int MAX_PIECES = 4096;
-    private static final int MAX_STRUCT_STARTS = 64;
+    public static final int MAX_PIECES = 2048;
+    public static final int MAX_VOXELS = 1_048_576; // 1M real structure voxels (2 MB packed uint16)
+    private static final int MAX_STRUCT_STARTS = 48;
     private static final int HEADER_BYTES = 16;
-    private static final int PIECE_STRIDE_BYTES = 32; // 2 x vec4
-    private static final int TOTAL_BYTES = HEADER_BYTES + MAX_PIECES * PIECE_STRIDE_BYTES;
+    private static final int PIECE_STRIDE_BYTES = 32; // 2 x ivec4
+    private static final int PIECE_TABLE_BYTES = MAX_PIECES * PIECE_STRIDE_BYTES; // 64 KB
+    private static final int VOXEL_DATA_BYTES = MAX_VOXELS * 2; // 2 MB
+    private static final int TOTAL_BYTES = HEADER_BYTES + PIECE_TABLE_BYTES + VOXEL_DATA_BYTES;
 
-    public record PieceBox(float minX, float minY, float minZ, float maxX,
-                           float maxY, float maxZ, int wallMatId, int roofMatId) {}
+    public record BakedPiece(int minX, int minY, int minZ, int sizeX, int sizeY, int sizeZ,
+                             int voxelOffset, short[] voxels) {}
 
     private int stampSsboId = 0;
     private volatile int lastStampCount = 0;
+    private volatile int lastVoxelCount = 0;
     private final AtomicBoolean scanInFlight = new AtomicBoolean(false);
     private final AtomicReference<ByteBuffer> pendingUploadBuf = new AtomicReference<>(null);
     private volatile int pendingPieceCount = 0;
+    private volatile int pendingVoxelCount = 0;
     private final ExecutorService scanExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "lodseedgen-stage4-struct");
         t.setDaemon(true);
@@ -68,17 +88,22 @@ public final class GpuStructureStampExtractor implements AutoCloseable {
         return lastStampCount;
     }
 
-    /** Called once per frame on the Render thread: uploads completed background scan in < 0.05 ms. */
+    public int getLastVoxelCount() {
+        return lastVoxelCount;
+    }
+
+    /** Called once per frame on the Render thread: uploads completed background voxel bake in < 0.2 ms. */
     public void pollPendingUpload() {
         if (stampSsboId == 0) return;
         ByteBuffer buf = pendingUploadBuf.getAndSet(null);
         if (buf != null) {
             GL46.glNamedBufferSubData(stampSsboId, 0L, buf);
             lastStampCount = pendingPieceCount;
+            lastVoxelCount = pendingVoxelCount;
         }
     }
 
-    /** Non-blocking: schedules background CPU Structure.generate() scan and never stalls the Render thread. */
+    /** Non-blocking: schedules background CPU StructureStart real block baking. */
     public void scanAndUpload(ServerLevel level, int centerChunkX, int centerChunkZ, int radiusChunks) {
         if (stampSsboId == 0 || level == null) {
             return;
@@ -96,19 +121,29 @@ public final class GpuStructureStampExtractor implements AutoCloseable {
                 var rs = level.getChunkSource().randomState();
                 var tm = level.getStructureManager();
                 int seaLevel = gen.getSeaLevel();
+                int minY = level.getMinY();
+                int maxY = minY + level.getHeight() - 1;
 
-                List<PieceBox> found = new ArrayList<>(512);
+                List<BakedPiece> bakedPieces = new ArrayList<>(256);
+                int totalVoxels = 0;
                 int structStartsBuilt = 0;
 
+                // Reusable virtual WorldGenLevel scratch for baking each StructureStart's real blocks
+                Long2IntOpenHashMap placedMats = new Long2IntOpenHashMap(4096);
+                placedMats.defaultReturnValue(-1);
+                List<BlockState> statePalette = new ArrayList<>(256);
+                statePalette.add(Blocks.AIR.defaultBlockState());
+                WorldGenLevel virtualStage = createVirtualStage(level, placedMats, statePalette, rs, seaLevel);
+
                 for (Holder<StructureSet> holder : sets) {
-                    if (found.size() >= MAX_PIECES || structStartsBuilt >= MAX_STRUCT_STARTS) break;
+                    if (bakedPieces.size() >= MAX_PIECES || totalVoxels >= MAX_VOXELS || structStartsBuilt >= MAX_STRUCT_STARTS) break;
                     StructureSet set = holder.value();
                     StructurePlacement placement = set.placement();
                     String idStr = holder.unwrapKey().map(k -> k.identifier().toString().toLowerCase()).orElse("modded");
                     if (isPurelyUnderground(idStr)) continue;
 
-                    for (int dz = -scanR; dz <= scanR && found.size() < MAX_PIECES && structStartsBuilt < MAX_STRUCT_STARTS; dz++) {
-                        for (int dx = -scanR; dx <= scanR && found.size() < MAX_PIECES && structStartsBuilt < MAX_STRUCT_STARTS; dx++) {
+                    for (int dz = -scanR; dz <= scanR && bakedPieces.size() < MAX_PIECES && structStartsBuilt < MAX_STRUCT_STARTS; dz++) {
+                        for (int dx = -scanR; dx <= scanR && bakedPieces.size() < MAX_PIECES && structStartsBuilt < MAX_STRUCT_STARTS; dx++) {
                             int cx = centerChunkX + dx;
                             int cz = centerChunkZ + dz;
                             if (!placement.isStructureChunk(state, cx, cz)) {
@@ -146,18 +181,65 @@ public final class GpuStructureStampExtractor implements AutoCloseable {
                                         level,
                                         b -> struct.biomes().contains(b)
                                 );
-                                if (start != null && start.isValid()) {
-                                    structStartsBuilt++;
-                                    int[] mats = inferStructureMaterials(idStr);
-                                    for (StructurePiece piece : start.getPieces()) {
-                                        if (found.size() >= MAX_PIECES) break;
-                                        BoundingBox bb = piece.getBoundingBox();
-                                        if (bb.maxY() <= seaLevel || bb.getYSpan() < 2) continue;
-                                        if (bb.getYSpan() <= 2 && Math.max(bb.getXSpan(), bb.getZSpan()) > 12) continue;
-                                        found.add(new PieceBox(
-                                                bb.minX(), bb.minY(), bb.minZ(), bb.maxX() + 1,
-                                                bb.maxY() + 1, bb.maxZ() + 1, mats[0], mats[1]
-                                        ));
+                                if (start == null || !start.isValid()) continue;
+                                structStartsBuilt++;
+
+                                // Bake REAL blocks of this StructureStart into virtualStage via placeInChunk!
+                                placedMats.clear();
+                                statePalette.clear();
+                                statePalette.add(Blocks.AIR.defaultBlockState());
+
+                                BoundingBox startBox = start.getBoundingBox();
+                                int minCx = Math.max(startBox.minX() >> 4, cx - 6);
+                                int maxCx = Math.min(startBox.maxX() >> 4, cx + 6);
+                                int minCz = Math.max(startBox.minZ() >> 4, cz - 6);
+                                int maxCz = Math.min(startBox.maxZ() >> 4, cz + 6);
+                                WorldgenRandom random = new WorldgenRandom(new XoroshiroRandomSource(0L));
+
+                                for (int scx = minCx; scx <= maxCx; scx++) {
+                                    for (int scz = minCz; scz <= maxCz; scz++) {
+                                        random.setDecorationSeed(level.getSeed(), scx << 4, scz << 4);
+                                        BoundingBox cBox = new BoundingBox(scx << 4, minY + 1, scz << 4, (scx << 4) + 15, maxY - 1, (scz << 4) + 15);
+                                        try {
+                                            start.placeInChunk(virtualStage, level.structureManager(), gen, random, cBox, new ChunkPos(scx, scz));
+                                        } catch (Throwable ignored) {}
+                                    }
+                                }
+
+                                // Extract each StructurePiece's tight 3D voxel sub-grid from placedMats
+                                for (var piece : start.getPieces()) {
+                                    if (bakedPieces.size() >= MAX_PIECES || totalVoxels >= MAX_VOXELS) break;
+                                    BoundingBox bb = piece.getBoundingBox();
+                                    if (bb.maxY() <= seaLevel || bb.getYSpan() < 2) continue;
+                                    int sx = Math.min(64, bb.getXSpan());
+                                    int sy = Math.min(64, bb.getYSpan());
+                                    int sz = Math.min(64, bb.getZSpan());
+                                    int vol = sx * sy * sz;
+                                    if (vol <= 0 || totalVoxels + vol > MAX_VOXELS) continue;
+
+                                    short[] vox = new short[vol];
+                                    int nonAir = 0;
+                                    for (int lz = 0; lz < sz; lz++) {
+                                        int pz = bb.minZ() + lz;
+                                        for (int ly = 0; ly < sy; ly++) {
+                                            int py = bb.minY() + ly;
+                                            int rowBase = (lz * sy + ly) * sx;
+                                            for (int lx = 0; lx < sx; lx++) {
+                                                int px = bb.minX() + lx;
+                                                int packed = placedMats.get(BlockPos.asLong(px, py, pz));
+                                                if (packed > 0) {
+                                                    int matId = packed & 0xFFFF;
+                                                    if (matId > 0) {
+                                                        vox[rowBase + lx] = (short) matId;
+                                                        nonAir++;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (nonAir >= 4) {
+                                        bakedPieces.add(new BakedPiece(bb.minX(), bb.minY(), bb.minZ(), sx, sy, sz, totalVoxels, vox));
+                                        totalVoxels += vol;
                                     }
                                 }
                             } catch (Throwable ignored) {}
@@ -165,48 +247,150 @@ public final class GpuStructureStampExtractor implements AutoCloseable {
                     }
                 }
 
-                ByteBuffer buf = ByteBuffer.allocateDirect(TOTAL_BYTES).order(ByteOrder.nativeOrder());
-                buf.putInt(found.size());
+                int usedBytes = HEADER_BYTES + PIECE_TABLE_BYTES + ((totalVoxels + 1) & ~1) * 2;
+                ByteBuffer buf = ByteBuffer.allocateDirect(usedBytes).order(ByteOrder.nativeOrder());
+                // Header
+                buf.putInt(bakedPieces.size());
+                buf.putInt(totalVoxels);
                 buf.putInt(structStartsBuilt);
                 buf.putInt(0);
-                buf.putInt(0);
-                for (PieceBox p : found) {
-                    buf.putFloat(p.minX);
-                    buf.putFloat(p.minY);
-                    buf.putFloat(p.minZ);
-                    buf.putFloat(p.maxX);
-                    buf.putFloat(p.maxY);
-                    buf.putFloat(p.maxZ);
-                    buf.putFloat((float) p.wallMatId);
-                    buf.putFloat((float) p.roofMatId);
+                // Fixed-offset piece table (2048 entries x 32 bytes)
+                for (int i = 0; i < MAX_PIECES; i++) {
+                    if (i < bakedPieces.size()) {
+                        BakedPiece p = bakedPieces.get(i);
+                        int packedSize = (p.sizeX & 0xFF) | ((p.sizeY & 0xFF) << 8) | ((p.sizeZ & 0xFF) << 16);
+                        buf.putInt(p.minX);
+                        buf.putInt(p.minY);
+                        buf.putInt(p.minZ);
+                        buf.putInt(packedSize);
+                        buf.putInt(p.voxelOffset);
+                        buf.putInt(p.minX + p.sizeX);
+                        buf.putInt(p.minY + p.sizeY);
+                        buf.putInt(p.minZ + p.sizeZ);
+                    } else {
+                        for (int k = 0; k < 8; k++) buf.putInt(0);
+                    }
                 }
+                // Packed uint16 real material IDs
+                for (BakedPiece p : bakedPieces) {
+                    for (short s : p.voxels) {
+                        buf.putShort(s);
+                    }
+                }
+                if ((totalVoxels & 1) != 0) buf.putShort((short) 0);
                 buf.flip();
-                pendingPieceCount = found.size();
+
+                pendingPieceCount = bakedPieces.size();
+                pendingVoxelCount = totalVoxels;
                 pendingUploadBuf.set(buf);
                 double ms = (System.nanoTime() - t0) / 1_000_000.0;
                 LodSeedGenClient.LOGGER.info(
-                        "Stage-4 Hybrid Structures (async): assembled {} real StructureStarts -> queued {} Jigsaw piece boxes in {} ms",
-                        structStartsBuilt, found.size(), String.format("%.1f", ms));
+                        "Stage-4 Baked Structure Voxels (async): {} StructureStarts -> {} real pieces ({} exact block voxels) in {} ms",
+                        structStartsBuilt, bakedPieces.size(), totalVoxels, String.format("%.1f", ms));
             } catch (Throwable t) {
-                LodSeedGenClient.LOGGER.warn("Stage-4 Structure template bake failed: {}", t.getMessage());
+                LodSeedGenClient.LOGGER.warn("Stage-4 Structure voxel bake failed: {}", t.getMessage());
             } finally {
                 scanInFlight.set(false);
             }
         });
     }
 
+    /** Clean-room lightweight virtual WorldGenLevel capturing real blocks from StructureStart.placeInChunk(). */
+    private static WorldGenLevel createVirtualStage(
+            ServerLevel level,
+            Long2IntOpenHashMap placedMats,
+            List<BlockState> statePalette,
+            net.minecraft.world.level.levelgen.RandomState rs,
+            int seaLevel
+    ) {
+        return (WorldGenLevel) Proxy.newProxyInstance(
+                WorldGenLevel.class.getClassLoader(),
+                new Class<?>[]{WorldGenLevel.class},
+                (proxy, method, args) -> {
+                    String name = method.getName();
+                    if (name.equals("setBlock") && args != null && args.length >= 2 && args[0] instanceof BlockPos pos && args[1] instanceof BlockState st) {
+                        if (st.isAir() || st.is(Blocks.STRUCTURE_VOID) || st.is(Blocks.STRUCTURE_BLOCK)
+                                || st.is(Blocks.JIGSAW) || st.is(Blocks.BARRIER)) {
+                            placedMats.put(pos.asLong(), 0);
+                            return true;
+                        }
+                        int matId = LodSeedGenClient.getRealBlockMaterialId(st);
+                        int palIdx = Math.min(statePalette.size(), 65535);
+                        if (palIdx == statePalette.size()) statePalette.add(st);
+                        placedMats.put(pos.asLong(), (palIdx << 16) | (matId & 0xFFFF));
+                        return true;
+                    }
+                    if (name.equals("removeBlock") && args != null && args.length >= 1 && args[0] instanceof BlockPos pos) {
+                        placedMats.put(pos.asLong(), 0);
+                        return true;
+                    }
+                    if (name.equals("getBlockState") && args != null && args.length >= 1 && args[0] instanceof BlockPos pos) {
+                        int packed = placedMats.get(pos.asLong());
+                        if (packed >= 0) {
+                            int palIdx = (packed >>> 16) & 0xFFFF;
+                            return (palIdx < statePalette.size()) ? statePalette.get(palIdx) : Blocks.AIR.defaultBlockState();
+                        }
+                        int approxY = (int) rs.router().preliminarySurfaceLevel()
+                                .compute(new DensityFunction.SinglePointContext(pos.getX(), 0, pos.getZ())) + 8;
+                        if (pos.getY() < approxY) return Blocks.STONE.defaultBlockState();
+                        if (pos.getY() < seaLevel) return Blocks.WATER.defaultBlockState();
+                        return Blocks.AIR.defaultBlockState();
+                    }
+                    if (name.equals("getFluidState") && args != null && args.length >= 1 && args[0] instanceof BlockPos pos) {
+                        return (pos.getY() < seaLevel) ? Fluids.WATER.defaultFluidState() : Fluids.EMPTY.defaultFluidState();
+                    }
+                    if (name.equals("getHeight") && args != null && args.length >= 2) {
+                        int x, z;
+                        if (args[1] instanceof BlockPos bp) { x = bp.getX(); z = bp.getZ(); }
+                        else if (args.length >= 3 && args[1] instanceof Integer ix && args[2] instanceof Integer iz) { x = ix; z = iz; }
+                        else { return seaLevel; }
+                        int approxY = (int) rs.router().preliminarySurfaceLevel()
+                                .compute(new DensityFunction.SinglePointContext(x, 0, z)) + 8;
+                        if (args[0] == Heightmap.Types.WORLD_SURFACE_WG || args[0] == Heightmap.Types.WORLD_SURFACE) {
+                            return Math.max(approxY, seaLevel);
+                        }
+                        return approxY;
+                    }
+                    if (name.equals("ensureCanWrite")) return true;
+                    if (name.equals("isStateAtPosition") && args != null && args.length == 2
+                            && args[0] instanceof BlockPos pos && args[1] instanceof java.util.function.Predicate<?> pred) {
+                        @SuppressWarnings("unchecked")
+                        var p = (java.util.function.Predicate<BlockState>) pred;
+                        int packed = placedMats.get(pos.asLong());
+                        BlockState bs = (packed >= 0 && ((packed >>> 16) & 0xFFFF) < statePalette.size())
+                                ? statePalette.get((packed >>> 16) & 0xFFFF) : Blocks.AIR.defaultBlockState();
+                        return p.test(bs);
+                    }
+                    if (name.equals("addFreshEntity") || name.equals("addFreshEntityWithPassengers")
+                            || name.equals("scheduleTick") || name.equals("blockUpdated")) {
+                        return method.getReturnType() == boolean.class ? Boolean.FALSE : null;
+                    }
+                    if (name.equals("getSeed")) return level.getSeed();
+                    if (name.equals("getLevel")) return level;
+                    if (name.equals("registryAccess")) return level.registryAccess();
+                    if (name.equals("enabledFeatures")) return level.enabledFeatures();
+                    if (name.equals("getMinY")) return level.getMinY();
+                    if (name.equals("getMaxY")) return level.getMaxY();
+                    if (name.equals("getHeight") && (args == null || args.length == 0)) return level.getHeight();
+                    if (name.equals("getSeaLevel")) return seaLevel;
+                    if (name.equals("getRandom")) return level.getRandom();
+                    if (name.equals("getBlockEntity")) return null;
+                    // Fallback default values for any other unused WorldGenLevel methods
+                    Class<?> rt = method.getReturnType();
+                    if (rt == boolean.class) return Boolean.FALSE;
+                    if (rt == int.class) return 0;
+                    if (rt == long.class) return 0L;
+                    if (rt == float.class) return 0.0f;
+                    if (rt == double.class) return 0.0;
+                    return null;
+                }
+        );
+    }
+
     private static boolean isPurelyUnderground(String id) {
         return id.contains("mineshaft") || id.contains("stronghold") || id.contains("ancient_city")
                 || id.contains("trial_chamber") || id.contains("buried_treasure") || id.contains("shipwreck")
                 || id.contains("ocean_ruin") || id.contains("monument") || id.contains("fossil");
-    }
-
-    private static int[] inferStructureMaterials(String id) {
-        if (id.contains("desert") || id.contains("pyramid")) return new int[]{5, 5};
-        if (id.contains("nether") || id.contains("fortress") || id.contains("bastion")) return new int[]{6, 12};
-        if (id.contains("end_city")) return new int[]{8, 13};
-        if (id.contains("village") || id.contains("mansion") || id.contains("outpost")) return new int[]{22, 21};
-        return new int[]{23, 21};
     }
 
     @Override
