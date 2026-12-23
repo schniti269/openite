@@ -99,7 +99,7 @@ modrinth {
     } else {
         changelog = "Openite ${project.version}"
     }
-    syncBodyFrom = rootProject.file("README.md").text
+    syncBodyFrom = rootProject.file("README.md").text.replaceAll(/(src="|\]\()(docs\/[^"\)]+)/, '$1https://raw.githubusercontent.com/schniti269/openite/main/$2')
     dependencies {
         required.project "fabric-api"
         optional.project "sodium"
