@@ -52,7 +52,7 @@ import org.slf4j.LoggerFactory;
 import java.nio.file.Path;
 
 /**
- * Client entrypoint for nvidium-lod-seedgen (Minecraft 26.2 / Fabric).
+ * Client entrypoint for Openite (Minecraft 26.2 / Fabric).
  * Orchestrates OpenGL 4.6 capability detection, strict VRAM budgeting, 4-zone octree,
  * unified Hi-Z culling, dual draw backend (NV_MESH / IRIS_INDIRECT), 3-tier worldgen,
  * in-game 5-slider config screen (O key), and toggleable debug HUD (F8 key).
@@ -238,7 +238,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
                 return;
             }
             String line1 = getDebugHudLine();
-            String line2 = DebugHudOverlay.formatSubLine(quadAllocator, config.rFullChunks, config.rMaxChunks, debugHighlight);
+            String line2 = DebugHudOverlay.formatSubLine(quadAllocator, ramPyramidStore, config.rFullChunks, config.rMaxChunks, debugHighlight);
             int boxW = Math.max(mc.font.width(line1), mc.font.width(line2)) + 8;
             graphics.fill(4, 4, 4 + boxW, 26, 0x88000000);
             graphics.text(mc.font, line1, 8, 6, 0xFFFFFFFF);
@@ -682,14 +682,16 @@ public final class LodSeedGenClient implements ClientModInitializer {
                     GL46.glNamedBufferSubData(quadAllocator.getQuadPoolSsboId(), byteOffset, quads);
                 }
             }
-            // Store lossless 1x1 brick in Tier B Off-Heap MemorySegment RAM & trigger bottom-up LOD 1 mip-pooling!
+            // Store lossless 1x1 brick in Tier B Off-Heap MemorySegment RAM & chain bottom-up LOD 1->2->3 mip-pooling!
             if (ramPyramidStore != null && done.packedVoxels32k() != null) {
                 ramPyramidStore.putBrick(key, done.packedVoxels32k());
+                ramPyramidStore.poolChildOctantIntoParent(key, done.packedVoxels32k());
                 int bx = dev.schniti.lodseedgen.lod.LodNodeKey.unpackX(key);
                 int by = dev.schniti.lodseedgen.lod.LodNodeKey.unpackY(key);
                 int bz = dev.schniti.lodseedgen.lod.LodNodeKey.unpackZ(key);
-                long parentKey = dev.schniti.lodseedgen.lod.LodNodeKey.pack(1, bx >> 1, by >> 1, bz >> 1);
-                octreeManager.queueBottomUpMipRebuild(parentKey);
+                octreeManager.queueBottomUpMipRebuild(dev.schniti.lodseedgen.lod.LodNodeKey.pack(1, bx >> 1, by >> 1, bz >> 1));
+                octreeManager.queueBottomUpMipRebuild(dev.schniti.lodseedgen.lod.LodNodeKey.pack(2, bx >> 2, by >> 2, bz >> 2));
+                octreeManager.queueBottomUpMipRebuild(dev.schniti.lodseedgen.lod.LodNodeKey.pack(3, bx >> 3, by >> 3, bz >> 3));
             }
             octreeManager.promoteBrick(key, BrickProvenance.REAL_CACHED, Integer.MAX_VALUE);
             BrickState state = octreeManager.getBrickState(key);
@@ -723,11 +725,11 @@ public final class LodSeedGenClient implements ClientModInitializer {
                 int pbx = Math.floorDiv((int) Math.floor(mc.player.getX()), 32);
                 int pbz = Math.floorDiv((int) Math.floor(mc.player.getZ()), 32);
                 int rMinB = Math.max(1, config.rSimChunks / 2);
-                int rMaxB = 24; // 48 chunks radius (Zone 2 exact CPU FEATURES ring)
+                int rMaxB = 64; // 128 chunks radius (2,048 blocks!) for Stage 5 exact CPU FEATURES (0 FPS impact on 8 low-prio threads)
                 int scheduled = 0;
-                for (int r = rMinB; r <= rMaxB && scheduled < 2; r++) {
-                    for (int dz = -r; dz <= r && scheduled < 2; dz++) {
-                        for (int dx = -r; dx <= r && scheduled < 2; dx++) {
+                for (int r = rMinB; r <= rMaxB && scheduled < 6; r++) {
+                    for (int dz = -r; dz <= r && scheduled < 6; dz++) {
+                        for (int dx = -r; dx <= r && scheduled < 6; dx++) {
                             if (Math.max(Math.abs(dx), Math.abs(dz)) != r) continue;
                             int bx = pbx + dx;
                             int bz = pbz + dz;
@@ -747,7 +749,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
         }
 
         long nowMs = System.currentTimeMillis();
-        for (int i = 0; i < 8; i++) {
+        for (int i = 0; i < 12; i++) {
             var dec = stage5Decorator.pollCompleted();
             if (dec == null) break;
             long key = dec.brickKey();
@@ -761,11 +763,13 @@ public final class LodSeedGenClient implements ClientModInitializer {
 
             if (ramPyramidStore != null) {
                 ramPyramidStore.putBrick(key, vox);
+                ramPyramidStore.poolChildOctantIntoParent(key, vox);
                 int bx = dev.schniti.lodseedgen.lod.LodNodeKey.unpackX(key);
                 int by = dev.schniti.lodseedgen.lod.LodNodeKey.unpackY(key);
                 int bz = dev.schniti.lodseedgen.lod.LodNodeKey.unpackZ(key);
-                octreeManager.queueBottomUpMipRebuild(
-                        dev.schniti.lodseedgen.lod.LodNodeKey.pack(1, bx >> 1, by >> 1, bz >> 1));
+                octreeManager.queueBottomUpMipRebuild(dev.schniti.lodseedgen.lod.LodNodeKey.pack(1, bx >> 1, by >> 1, bz >> 1));
+                octreeManager.queueBottomUpMipRebuild(dev.schniti.lodseedgen.lod.LodNodeKey.pack(2, bx >> 2, by >> 2, bz >> 2));
+                octreeManager.queueBottomUpMipRebuild(dev.schniti.lodseedgen.lod.LodNodeKey.pack(3, bx >> 3, by >> 3, bz >> 3));
             }
 
             int scratchSlot = 224 + (i & 7);
@@ -1802,7 +1806,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
         gpuBiomeExtractor = new dev.schniti.lodseedgen.worldgen.GpuBiomeLutExtractor();
         gpuBiomeExtractor.initGpuBuffer();
         ramPyramidStore = new dev.schniti.lodseedgen.storage.RamMipmapPyramidStore(
-                512, dev.schniti.lodseedgen.storage.RamMipmapPyramidStore.DEFAULT_R_RAM_CHUNKS);
+                1024, dev.schniti.lodseedgen.storage.RamMipmapPyramidStore.DEFAULT_R_RAM_CHUNKS);
         stage5Decorator = new dev.schniti.lodseedgen.worldgen.Stage5FeatureDecorator();
         Minecraft mcNow = Minecraft.getInstance();
         if (mcNow != null && mcNow.getSingleplayerServer() != null) {
@@ -1870,7 +1874,11 @@ public final class LodSeedGenClient implements ClientModInitializer {
         UnifiedLodRenderer.BackendMode mode = (renderer != null && irisBridge != null)
                 ? renderer.selectBackend(irisBridge.isShaderPackInUse())
                 : UnifiedLodRenderer.BackendMode.IRIS_INDIRECT;
-        return DebugHudOverlay.formatLine(mode, octreeManager, quadAllocator, activeWorldgenPipeline.getActiveTier1Backend());
+        return DebugHudOverlay.formatLine(
+                mode, octreeManager, activeWorldgenPipeline.getActiveTier1Backend(),
+                gpuStructureExtractor != null ? gpuStructureExtractor.getLastStampCount() : 0,
+                stage5Decorator != null ? stage5Decorator.getTotalDecoratedBricks() : 0L,
+                computePipeline != null ? computePipeline.getBottomUpMipsDispatched() : 0L);
     }
 
     public static void shutdown() {

@@ -24,7 +24,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
- * Clean-room MIT Lossless 1x1x1 Real-Chunk Brick Mesher (Zone 2 Nvidium Hybrid Cache).
+ * Clean-room MIT Lossless 1x1x1 Real-Chunk Brick Mesher (Openite Zone 2 Cache).
  *
  * Captures every visited 2x2-chunk LOD 0 brick column (bx, bz) directly from real LevelChunk BlockStates
  * using the universal 4,096-block DefaultBlockColorBakery registry (zero hardcoded block whitelists!).

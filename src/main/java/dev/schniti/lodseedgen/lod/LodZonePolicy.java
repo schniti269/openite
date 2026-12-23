@@ -9,7 +9,7 @@ import dev.schniti.lodseedgen.config.LodEngineConfig;
 public final class LodZonePolicy {
     public enum Zone {
         ZONE_1_REAL_MC,
-        ZONE_2_NVIDIUM_HYBRID,
+        ZONE_2_STAGE5_PYRAMID,
         ZONE_3_LOD_TRANSITION,
         ZONE_4_SEEDGEN_HORIZON,
         OUT_OF_RANGE
@@ -22,7 +22,7 @@ public final class LodZonePolicy {
             return Zone.ZONE_1_REAL_MC;
         }
         if (distanceChunks <= cfg.rFullChunks) {
-            return Zone.ZONE_2_NVIDIUM_HYBRID;
+            return Zone.ZONE_2_STAGE5_PYRAMID;
         }
         float rMid = cfg.rMidChunks();
         if (distanceChunks <= rMid) {

@@ -51,7 +51,7 @@ import java.util.concurrent.atomic.AtomicLong;
  *     upload, and bottom-up GPU mip-pooling (LOD 0 -> LOD 1 -> LOD 2 -> LOD 3).
  */
 public final class Stage5FeatureDecorator implements AutoCloseable {
-    public static final int RING_SLOTS = 32;
+    public static final int RING_SLOTS = 64; // 64 x 4 KB = 256 KB persistent mapped readback ring
     public static final int SLOT_INTS = 1024; // 32x32 columns = 4,096 bytes (4 KB!)
     public static final int SLOT_BYTES = SLOT_INTS * Integer.BYTES;
     private static final long TOTAL_BYTES = (long) RING_SLOTS * SLOT_BYTES;
@@ -78,9 +78,10 @@ public final class Stage5FeatureDecorator implements AutoCloseable {
     private final ExecutorService workers;
 
     public Stage5FeatureDecorator() {
-        this.workers = Executors.newFixedThreadPool(4, r -> {
-            Thread t = new Thread(r, "lodseedgen-stage5-features");
+        this.workers = Executors.newFixedThreadPool(8, r -> {
+            Thread t = new Thread(r, "openite-stage5-features");
             t.setDaemon(true);
+            t.setPriority(Thread.MIN_PRIORITY + 1); // Never steal CPU from Render thread -> 0 FPS impact!
             return t;
         });
     }

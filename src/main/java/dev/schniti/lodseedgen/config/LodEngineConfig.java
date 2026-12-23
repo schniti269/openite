@@ -20,7 +20,7 @@ public final class LodEngineConfig {
     /** Zone 1: Synced to vanilla Minecraft render distance (chunks). */
     public int rSimChunks = 16;
 
-    /** Zone 2: Full 1x1x1 Nvidium hybrid plateau radius (chunks). 64 for 8 GB VRAM, 96+ for 12 GB+. */
+    /** Zone 2: Full 1x1x1 Stage-5 + real-chunk plateau radius (chunks). 64 for 8 GB VRAM, 128+ for 12 GB+. */
     public int rFullChunks = 64;
 
     /** Zone 4: Maximum GPU SeedGen horizon radius (chunks). Up to 65,536 chunks (1,048,576 blocks = 1M blocks)! */
@@ -135,7 +135,7 @@ public final class LodEngineConfig {
             props.setProperty("manualMultiplayerSeed", String.valueOf(manualMultiplayerSeed));
         }
         try (var writer = Files.newBufferedWriter(file, StandardCharsets.UTF_8)) {
-            props.store(writer, "nvidium-lod-seedgen unified 5-slider configuration");
+            props.store(writer, "Openite unified configuration");
         }
     }
 

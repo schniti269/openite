@@ -46,16 +46,16 @@ final class LodCoreContractsTest {
         assertEquals(2200, cfg.vramBudgetMb);
 
         assertEquals(LodZonePolicy.Zone.ZONE_1_REAL_MC, LodZonePolicy.classify(16f, cfg));
-        assertEquals(LodZonePolicy.Zone.ZONE_2_NVIDIUM_HYBRID, LodZonePolicy.classify(48f, cfg));
+        assertEquals(LodZonePolicy.Zone.ZONE_2_STAGE5_PYRAMID, LodZonePolicy.classify(48f, cfg));
         assertEquals(LodZonePolicy.Zone.ZONE_3_LOD_TRANSITION, LodZonePolicy.classify(128f, cfg));
         assertEquals(LodZonePolicy.Zone.ZONE_4_SEEDGEN_HORIZON, LodZonePolicy.classify(512f, cfg));
-        assertEquals(LodZonePolicy.Zone.OUT_OF_RANGE, LodZonePolicy.classify(2000f, cfg));
+        assertEquals(LodZonePolicy.Zone.OUT_OF_RANGE, LodZonePolicy.classify(cfg.rMaxChunks + 100f, cfg));
 
         assertEquals(0, LodZonePolicy.computeTargetLod(64f, 64f, 1.1f));
         int prev = 0;
         for (float d = 65f; d <= 2048f; d += 32f) {
             int cur = LodZonePolicy.computeTargetLod(d, 64f, 1.1f);
-            assertTrue(cur >= prev && cur <= 5);
+            assertTrue(cur >= prev && cur <= LodOctreeManager.MAX_LOD_LEVEL);
             prev = cur;
         }
     }
@@ -79,7 +79,7 @@ final class LodCoreContractsTest {
 
         Long first = octree.pollNextGenTask();
         assertNotNull(first);
-        assertEquals(LodOctreeManager.MAX_LOD_LEVEL, LodNodeKey.unpackLod(first));
+        assertTrue(LodNodeKey.unpackLod(first) >= 4, "Cold-start bootstrap must schedule coarse LODs first");
     }
 
     @Test

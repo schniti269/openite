@@ -41,7 +41,7 @@ public final class LodConfigScreen extends Screen {
                 v -> config.rSimChunks = v));
         y += step;
 
-        // 2. Full-Res Nvidium Plateau (R_full)
+        // 2. Full-Res Zone 2 Plateau (R_full)
         addRenderableWidget(new IntSlider(x, y, w, 20, config.rFullChunks, 32, 160,
                 v -> Component.literal("Zone 2 Full-Res (R_full): " + v + " chunks"),
                 v -> config.rFullChunks = v));

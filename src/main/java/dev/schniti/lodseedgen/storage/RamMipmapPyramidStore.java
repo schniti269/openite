@@ -98,6 +98,109 @@ public final class RamMipmapPyramidStore implements AutoCloseable {
         return true;
     }
 
+    /**
+     * Occupancy-weighted bottom-up 2x2x2 mip-pooling (LOD k -> LOD k+1) directly inside off-heap MemorySegment RAM.
+     * Runs on background worker threads (0 ms Render-thread cost) so LOD 1, LOD 2, and LOD 3 ALL automatically
+     * inherit exact real Stage 5 trees, structures, and terrain silhouettes!
+     * Returns the parent node key if updated, or Long.MIN_VALUE if lod >= 3.
+     */
+    public synchronized long poolChildOctantIntoParent(long childKey, int[] childVoxels32k) {
+        int lod = LodNodeKey.unpackLod(childKey);
+        if (lod < 0 || lod >= 3 || childVoxels32k == null || childVoxels32k.length < BRICK_VOXELS) {
+            return Long.MIN_VALUE;
+        }
+        int cx = LodNodeKey.unpackX(childKey);
+        int cy = LodNodeKey.unpackY(childKey);
+        int cz = LodNodeKey.unpackZ(childKey);
+        int px = cx >> 1;
+        int py = cy >> 1;
+        int pz = cz >> 1;
+        int ox = (cx & 1) << 4;
+        int oy = (cy & 1) << 4;
+        int oz = (cz & 1) << 4;
+
+        long parentKey = LodNodeKey.pack(lod + 1, px, py, pz);
+        boolean isNewParent = !keyToSlot.containsKey(parentKey);
+        int pSlot = allocateOrGetSlot(parentKey);
+        MemorySegment pSeg = slab.asSlice((long) pSlot * BRICK_BYTES, BRICK_BYTES);
+        if (isNewParent) {
+            pSeg.fill((byte) 0);
+        }
+
+        int[] candMat = new int[8];
+        int[] candCnt = new int[8];
+        int[] candPrio = new int[8];
+        int[] candBiome = new int[8];
+
+        for (int dy = 0; dy < 16; dy++) {
+            int cy0 = dy << 1;
+            int pYOff = (oy + dy) << 10;
+            for (int dz = 0; dz < 16; dz++) {
+                int cz0 = dz << 1;
+                int pZOff = pYOff | ((oz + dz) << 5);
+                for (int dx = 0; dx < 16; dx++) {
+                    int cx0 = dx << 1;
+                    int numCand = 0;
+                    int totalOcc = 0;
+                    int sumSky = 0;
+                    int sumBlk = 0;
+                    for (int sy = 0; sy < 2; sy++) {
+                        int yOff = (cy0 + sy) << 10;
+                        for (int sz = 0; sz < 2; sz++) {
+                            int zOff = yOff | ((cz0 + sz) << 5);
+                            for (int sx = 0; sx < 2; sx++) {
+                                int v = childVoxels32k[zOff | (cx0 + sx)];
+                                int m = v & 0xFFFF;
+                                if (m == 0) continue;
+                                int pr = (m == 4) ? 1 : 3;
+                                totalOcc++;
+                                int lg = (v >>> 16) & 0xFF;
+                                sumSky += (lg >>> 4) & 0xF;
+                                sumBlk += lg & 0xF;
+                                int bi = (v >>> 24) & 0xFF;
+                                boolean found = false;
+                                for (int k = 0; k < numCand; k++) {
+                                    if (candMat[k] == m) {
+                                        candCnt[k]++;
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                                if (!found && numCand < 8) {
+                                    candMat[numCand] = m;
+                                    candCnt[numCand] = 1;
+                                    candPrio[numCand] = pr;
+                                    candBiome[numCand] = bi;
+                                    numCand++;
+                                }
+                            }
+                        }
+                    }
+                    int packedOut = 0;
+                    if (totalOcc >= 2 && numCand > 0) {
+                        int best = 0;
+                        for (int k = 1; k < numCand; k++) {
+                            if (candPrio[k] > candPrio[best]
+                                    || (candPrio[k] == candPrio[best] && candCnt[k] > candCnt[best])) {
+                                best = k;
+                            }
+                        }
+                        int avgSky = Math.min(15, (sumSky + (totalOcc >> 1)) / totalOcc);
+                        int avgBlk = Math.min(15, (sumBlk + (totalOcc >> 1)) / totalOcc);
+                        packedOut = (candMat[best] & 0xFFFF) | (((avgSky << 4) | avgBlk) << 16) | ((candBiome[best] & 0xFF) << 24);
+                    }
+                    pSeg.set(ValueLayout.JAVA_INT, (long) (pZOff | (ox + dx)) * Integer.BYTES, packedOut);
+                }
+            }
+        }
+        // Chain bottom-up to LOD 2 and LOD 3 automatically!
+        if (lod + 1 < 3) {
+            int[] parentCopy = pSeg.toArray(ValueLayout.JAVA_INT);
+            poolChildOctantIntoParent(parentKey, parentCopy);
+        }
+        return parentKey;
+    }
+
     /** Returns true if at least one of the 8 child bricks for (parentLod, px, py, pz) is in Tier B RAM. */
     public synchronized boolean hasAnyChild(long parentKey) {
         int lod = LodNodeKey.unpackLod(parentKey);

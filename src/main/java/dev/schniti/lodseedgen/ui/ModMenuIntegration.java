@@ -5,7 +5,7 @@ import com.terraformersmc.modmenu.api.ModMenuApi;
 
 /**
  * Optional ModMenu integration exposing the unified 5-slider LOD Config Screen
- * directly inside Mods -> Nvidium-Style LOD SeedGen -> Config.
+ * directly inside Mods -> Openite -> Config.
  */
 public final class ModMenuIntegration implements ModMenuApi {
     @Override

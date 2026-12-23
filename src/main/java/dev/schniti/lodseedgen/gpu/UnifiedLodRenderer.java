@@ -13,7 +13,7 @@ import java.nio.ByteBuffer;
 import java.nio.file.Path;
 
 /**
- * Dual-backend Nvidium-style LOD renderer implementing the 7-stage frame graph:
+ * Dual-backend Openite GPU-driven LOD renderer implementing the 7-stage frame graph:
  * - Path A (Iris OFF + NVIDIA RTX): GL_NV_mesh_shader (16 quads/workgroup)
  * - Path B (Iris ON OR AMD/Intel): Zero-VBO glMultiDrawElementsIndirect
  *
