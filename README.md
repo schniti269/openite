@@ -27,9 +27,9 @@
 - **Zero Pre-Gen Wait:** Join a brand-new world and watch continents 100+ km away resolve in seconds.
 
 <p align="center">
-  <img src="docs/assets/openite_demo.gif" alt="Openite live GPU piece-by-piece 1,048,576-block horizon generation with Photon shaders" width="720" />
+  <img src="docs/assets/openite_demo.gif" alt="Openite slow-motion visualization of GPU piece-by-piece 1,048,576-block horizon generation with Photon shaders" width="720" />
   <br />
-  <em>Live GPU world generation resolving out to a 1,048,576-block horizon in real time (Minecraft 26.2 + Sodium + Iris/Photon + Tectonic, RTX 4070 Laptop GPU).</em>
+  <em>Slow-motion visualization of Openite's GPU world generator resolving out to a 1,048,576-block horizon from the foreground forest (real-time GPU resolution completes in ~1.5 s on an RTX 4070 Laptop GPU — Minecraft 26.2 + Sodium + Iris/Photon + Tectonic).</em>
 </p>
 
 ---
