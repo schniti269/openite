@@ -1,27 +1,46 @@
-# Openite
+<p align="center">
+  <img src="docs/assets/hero_banner.png" alt="Openite — 15,000,000+ Chunks/Sec OpenGL 4.6 GPU LOD Engine" width="100%" />
+</p>
 
-**Open-source (MIT) OpenGL 4.6 GPU-accelerated LOD worldgen & rendering engine for Minecraft 26.2 (Fabric, Sodium, Iris).**
-
-Openite compiles Minecraft's live `NoiseRouter` and `SurfaceRules` directly to GLSL 460 compute shaders, generating distant terrain straight from the world seed on your GPU—no pre-generating gigabytes of vanilla chunks, no closed-source JARs, no CUDA or native DLLs, and full compatibility with **Iris Shaders** (including volumetric clouds and water reflections) and **modded worldgen** (Tectonic, Terralith, datapacks, all dimensions).
-
----
-
-## Key Capabilities
-
-- **GPU-Accelerated SeedGen (Zero Pre-Gen Wait):** Compiles the active dimension's `NoiseRouter` and `SurfaceRules` ASTs to flat SSA GLSL 460 compute shaders. Generates **1.33M+ ch/s at LOD 0** and **16.4M+ ch/s at LOD 2** on an RTX 4070 Laptop GPU.
-- **1,048,576-Block View Distance at 170+ FPS:** Renders out to 65,536 chunks with **0.09 ms** LOD draw time while staying inside a strict **2,200 MB VRAM budget** (safe for 8 GB GPUs with shaders enabled).
-- **Dual Render Backend (Shaders OFF & ON):**
-  - **Path A (Shaders OFF, NVIDIA):** Hardware `GL_NV_mesh_shader` rendering.
-  - **Path B (Iris Shaders ON + AMD/Intel):** Zero-VBO `glMultiDrawElementsIndirect` hooked natively into Iris's `dh_terrain` and `dh_water` G-Buffer passes with Minecraft 26.2 Reverse-Z (`GL_ZERO_TO_ONE`) depth parity.
-- **v0.3 Two-Axis Architecture:**
-  - **5-Stage Additive Feature Pipeline:** GPU 3D Terrain Shape (`NoiseRouter`) → GPU 6D Biomes → GPU Compiled `SurfaceRules` AST → Hybrid Real `StructureStart` GPU Template Stamping → Zone 2 Exact CPU `FEATURES` via async 2D GPU readback.
-  - **Sparse Virtual Mipmap Pyramid:** Decouples storage (off-heap Java 25 `MemorySegment` System RAM + Zstd disk cache) from a 2.2 GB VRAM L1 render cache (`2 KB` paged 64-bit quad pool) with bottom-up occupancy-weighted GPU mip-pooling.
-- **Native Video Settings & Fog Control:** Configures directly inside **Options → Video Settings** (Sodium 0.9.2+ native Config API) and cleanly removes Minecraft's vanilla render-distance fog wall while preserving underwater/lava/blindness fog.
-- **100% Mod-Agnostic & Clean-Room MIT:** Dynamically bakes all registered blocks from `BuiltInRegistries.BLOCK` and the active resource pack's `blocks.png` atlas. Zero hardcoded block or biome whitelists.
+<p align="center">
+  <strong>15,000,000+ Chunks/Sec · 1,048,576-Block Horizons · 170+ FPS · Pure OpenGL 4.6 · Open Source</strong>
+</p>
 
 ---
 
-## Verified Benchmarks (RTX 4070 Laptop GPU 8 GB, MC 26.2, Photon v1.4, Tectonic 3.0.28)
+**Openite** compiles Minecraft's live `NoiseRouter` and `SurfaceRules` directly into **GLSL 460 compute shaders**, generating distant terrain straight from the world seed on your GPU—no pre-generating gigabytes of vanilla chunks, no closed-source JARs, no YouTuber-only gatekeeping, no CUDA or native DLLs, and full compatibility with **Iris Shaders** and **modded worldgen** (Tectonic, Terralith, datapacks, all dimensions).
+
+---
+
+<p align="left">
+  <img src="docs/assets/header_performance.png" alt="15M+ Chunks/Sec GPU Performance" height="44" />
+</p>
+
+- **15,000,000+ Chunks/Sec on a Laptop GPU:** Single-dispatch SM-shared GLSL 460 compute shaders hit **1.33M ch/s at LOD 0 (`1×1`)**, **3.27M ch/s at LOD 1 (`2×2`)**, and **16.4M ch/s at LOD 2 (`4×4`)** on an RTX 4070 Laptop GPU (`GL_TIME_ELAPSED` hardware-verified).
+- **1,048,576-Block View Distance at 173 FPS:** Renders out to 65,536 chunks in **0.09 ms** LOD draw time while staying strictly under a **2,200 MB VRAM budget** (safe for 8 GB GPUs with Photon shaders enabled).
+- **Zero Pre-Gen Wait:** Join a brand-new world and watch continents 100+ km away resolve in seconds.
+
+---
+
+<p align="left">
+  <img src="docs/assets/header_architecture.png" alt="v0.3 Two-Axis Architecture" height="44" />
+</p>
+
+Openite replaces fragmented 4-mod LOD stacks with one unified engine built on two orthogonal axes:
+
+1. **5-Stage Additive Feature Pipeline:** GPU 3D Terrain Shape (`NoiseRouter`) → GPU 6D Climate Biomes → GPU Compiled `SurfaceRules` AST → Hybrid Real `StructureStart` GPU Template Stamping → Zone 2 Exact CPU `FEATURES` via async 2D GPU readback.
+2. **Sparse Virtual Mipmap Pyramid:** Decouples storage (off-heap Java 25 `MemorySegment` System RAM + Zstd disk cache) from a 2.2 GB VRAM L1 render cache (`2 KB` paged 64-bit quad pool) with bottom-up occupancy-weighted GPU mip-pooling.
+3. **Dual Render Backend (Shaders OFF & ON):**
+   - **Path A (Shaders OFF, NVIDIA):** Hardware `GL_NV_mesh_shader`.
+   - **Path B (Iris Shaders ON + AMD/Intel):** Zero-VBO `glMultiDrawElementsIndirect` hooked natively into Iris's `dh_terrain` and `dh_water` G-Buffer passes with Minecraft 26.2 Reverse-Z (`GL_ZERO_TO_ONE`) depth parity.
+
+---
+
+<p align="left">
+  <img src="docs/assets/header_benchmarks.png" alt="Verified Benchmarks" height="44" />
+</p>
+
+Tested on **NVIDIA RTX 4070 Laptop GPU (8 GB)**, **Minecraft 26.2**, **Sodium 0.9.2**, **Iris 1.11.4 (Photon v1.4)**, **Tectonic 3.0.28**:
 
 | Metric | Measured Result |
 | :--- | :--- |
@@ -35,13 +54,16 @@ Full benchmark history, clinical semantic negative-image strips, and experiment 
 
 ---
 
-## Requirements
+<p align="left">
+  <img src="docs/assets/header_compatibility.png" alt="Compatibility & Requirements" height="44" />
+</p>
 
 - **Minecraft:** `26.2` (OpenGL backend)
 - **Mod Loader:** Fabric Loader `>= 0.20.1` + Fabric API
 - **Java:** Java `25`
-- **GPU:** OpenGL 4.6 capable GPU (NVIDIA, AMD, or Intel; `GL_NV_mesh_shader` used automatically on RTX GPUs when shaders are off)
-- **Optional (Recommended):** Sodium `>= 0.9.2`, Iris `>= 1.11.4`
+- **GPU:** OpenGL 4.6 capable GPU (NVIDIA, AMD, or Intel)
+- **Optional (Recommended):** Sodium `>= 0.9.2` (native **Options → Video Settings → Openite** tab), Iris `>= 1.11.4`
+- **Worldgen & Resource Packs:** Mod-agnostic (`BuiltInRegistries.BLOCK` + live `blocks.png` atlas; Tectonic, Terralith, datapacks, Nether, End).
 
 ## Building from Source
 
@@ -53,6 +75,4 @@ cd openite
 
 ## License & Credits
 
-Licensed under the **MIT License** ([`LICENSE`](LICENSE)).
-
-Openite is written completely clean-room from scratch. Architectural concepts were informed by the open Minecraft rendering community, including Nvidium, Voxy, Sodium, Iris, and SeedLOD.
+See [`LICENSE`](LICENSE). Openite is written completely clean-room from scratch. Architectural concepts were informed by the open Minecraft rendering community, including Nvidium, Voxy, Sodium, Iris, and SeedLOD.
