@@ -140,8 +140,9 @@ tasks.register('publishCurseForge', net.darkhax.curseforgegradle.TaskPublishCurs
     mainFile.addModLoader("Fabric")
     mainFile.addGameVersion("26.2")
     mainFile.addJavaVersion("Java 25")
+    mainFile.addEnvironment("Client")
     mainFile.addRequirement("fabric-api")
-    mainFile.addOptional("sodium", "iris")
+    mainFile.addOptional("sodium", "irisshaders")
     mainFile.changelog = rootProject.file("CHANGELOG.md").text
     mainFile.changelogType = "markdown"
 }
