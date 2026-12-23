@@ -87,6 +87,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
     private static GpuStructureStampExtractor gpuStructureExtractor;
     private static dev.schniti.lodseedgen.worldgen.GpuBiomeLutExtractor gpuBiomeExtractor;
     private static dev.schniti.lodseedgen.storage.RamMipmapPyramidStore ramPyramidStore;
+    private static dev.schniti.lodseedgen.worldgen.Stage5FeatureDecorator stage5Decorator;
     private static RealWorldgenBrickSampler realWorldgenSampler;
     private static dev.schniti.lodseedgen.worldgen.RealChunkBrickMesher realChunkMesher;
 
@@ -460,8 +461,9 @@ public final class LodSeedGenClient implements ClientModInitializer {
         if (dev.schniti.lodseedgen.render.IrisDhPipelineBridge.isRenderSuppressedForReference()) {
             return;
         }
-        // Upload lossless 1x1x1 visited real-chunk bricks into Zone 2 VRAM (eliminates real-to-LOD0 tree/terrain popping!)
+        // Upload lossless 1x1x1 visited real-chunk bricks + Stage 5 async GPU-readback FEATURES into Zone 2 VRAM!
         pumpRealChunkUploads();
+        pumpStage5Features();
         if (activeWorldgenPipeline.getActiveTier1Backend() != DimensionWorldgenPipeline.Tier1Backend.GPU_COMPILED_GLSL) {
             return;
         }
@@ -489,7 +491,10 @@ public final class LodSeedGenClient implements ClientModInitializer {
         int[] genSlots = new int[MAX_BRICKS_DISPATCH_PER_FRAME];
         long[] fusedKeys = new long[MAX_BRICKS_DISPATCH_PER_FRAME];
         int[] fusedSlots = new int[MAX_BRICKS_DISPATCH_PER_FRAME];
+        long[] mipKeys = new long[MAX_BRICKS_DISPATCH_PER_FRAME];
+        int[] mipSlots = new int[MAX_BRICKS_DISPATCH_PER_FRAME];
         int fusedCount = 0;
+        int mipCount = 0;
         int curQ = GPU_GEN_QUERIES[gpuQueryIdx];
         long tGenStart = System.nanoTime();
         long batchWorldChunks = 0L;
@@ -510,27 +515,15 @@ public final class LodSeedGenClient implements ClientModInitializer {
                 break;
             }
             int lod = dev.schniti.lodseedgen.lod.LodNodeKey.unpackLod(nextKey);
-            // v0.3 Axis B: Bottom-up occupancy-weighted GPU mip-pooling from Tier B Off-Heap MemorySegment RAM!
-            // Inside R_ram, whenever real 1x1 child bricks exist in Tier B RAM, pool LOD 1..3 bottom-up via mip_downsample.comp
-            // instead of independently re-sampling coarse noise from scratch!
+            // v0.3 Axis B: Collect bottom-up mip-pooling jobs and dispatch AFTER the terrain/fused batch
+            // so glUseProgram(mipDownsampleProgramId) never clobbers the active terrain compute batch!
             if (lod >= 1 && lod <= 3 && computePipeline.isMipPoolingReady()
                     && ramPyramidStore != null && ramPyramidStore.hasAnyChild(nextKey)) {
-                BrickState mState = octreeManager.getBrickState(nextKey);
-                if (mState != null) {
-                    mState.voxelSlot = slot;
-                    mState.firstPageTableIndex = slot * PAGES_PER_BRICK;
-                    mState.quadCount = 0;
-                    mState.tryPromote(BrickProvenance.REAL_CACHED, config.generationEpoch, System.currentTimeMillis());
-                    brickMetaTable.uploadBrick(slot, mState, true);
-                    int quadBase = slot * UnifiedLodRenderer.MAX_QUADS_PER_BRICK;
-                    if (computePipeline.dispatchMipDownsampleFromRam(
-                            ramPyramidStore, nextKey, slot,
-                            quadAllocator.getQuadPoolSsboId(), brickMetaTable.getSsboId(),
-                            quadBase, UnifiedLodRenderer.MAX_QUADS_PER_BRICK)) {
-                        batchWorldChunks += (4L << (Math.min(lod, 10) * 2));
-                        continue;
-                    }
-                }
+                mipKeys[mipCount] = nextKey;
+                mipSlots[mipCount] = slot;
+                mipCount++;
+                batchWorldChunks += (4L << (Math.min(lod, 10) * 2));
+                continue;
             }
             batchWorldChunks += (4L << (Math.min(lod, 10) * 2));
             if (canFuse && lod >= 0) {
@@ -613,6 +606,27 @@ public final class LodSeedGenClient implements ClientModInitializer {
             lastGenBatchMs = genMs;
             lastGenChunksPerSec = (genMs > 0.001) ? (long) (batchWorldChunks / (genMs / 1000.0)) : 0L;
         }
+        // Post-batch: run bottom-up occupancy-weighted mip-pooling from Tier B MemorySegment RAM (isolated GL program state!)
+        if (mipCount > 0 && ramPyramidStore != null && computePipeline.isMipPoolingReady()) {
+            long nowMipMs = System.currentTimeMillis();
+            for (int i = 0; i < mipCount; i++) {
+                long mKey = mipKeys[i];
+                int mSlot = mipSlots[i];
+                BrickState mState = octreeManager.getBrickState(mKey);
+                if (mState != null) {
+                    mState.voxelSlot = mSlot;
+                    mState.firstPageTableIndex = mSlot * PAGES_PER_BRICK;
+                    mState.quadCount = 0;
+                    mState.tryPromote(BrickProvenance.REAL_CACHED, config.generationEpoch, nowMipMs);
+                    brickMetaTable.uploadBrick(mSlot, mState, true);
+                    int quadBase = mSlot * UnifiedLodRenderer.MAX_QUADS_PER_BRICK;
+                    computePipeline.dispatchMipDownsampleFromRam(
+                            ramPyramidStore, mKey, mSlot,
+                            quadAllocator.getQuadPoolSsboId(), brickMetaTable.getSsboId(),
+                            quadBase, UnifiedLodRenderer.MAX_QUADS_PER_BRICK);
+                }
+            }
+        }
     }
 
     private static void pumpStage5Zone2Spiral(Minecraft client) {
@@ -685,6 +699,90 @@ public final class LodSeedGenClient implements ClientModInitializer {
                 state.quadCount = quads.length;
                 state.fadeStartMs = nowMs;
                 brickMetaTable.uploadBrick(slot, state, true);
+            }
+        }
+    }
+
+    /**
+     * v0.3 Stage 5: Polls non-blocking 4 KB GPU 2D surface readback fences, schedules un-decorated Zone 2
+     * columns (R_sim .. 48c), and uploads completed real-FEATURES 32^3 bricks into Tier B RAM + VRAM L1
+     * + bottom-up mip-pooling (LOD 0 -> LOD 1 -> LOD 2 -> LOD 3).
+     */
+    private static void pumpStage5Features() {
+        if (stage5Decorator == null || !stage5Decorator.isReady()
+                || brickPool == null || quadAllocator == null || brickMetaTable == null || computePipeline == null) {
+            return;
+        }
+        stage5Decorator.pollFences();
+
+        Minecraft mc = Minecraft.getInstance();
+        if (mc != null && mc.player != null && mc.level != null && mc.getSingleplayerServer() != null
+                && octreeManager.getForceLod() < 0 && gpuNoiseExtractor != null && gpuBiomeExtractor != null) {
+            var sl = mc.getSingleplayerServer().getLevel(mc.level.dimension());
+            if (sl != null) {
+                int pbx = Math.floorDiv((int) Math.floor(mc.player.getX()), 32);
+                int pbz = Math.floorDiv((int) Math.floor(mc.player.getZ()), 32);
+                int rMinB = Math.max(1, config.rSimChunks / 2);
+                int rMaxB = 24; // 48 chunks radius (Zone 2 exact CPU FEATURES ring)
+                int scheduled = 0;
+                for (int r = rMinB; r <= rMaxB && scheduled < 2; r++) {
+                    for (int dz = -r; dz <= r && scheduled < 2; dz++) {
+                        for (int dx = -r; dx <= r && scheduled < 2; dx++) {
+                            if (Math.max(Math.abs(dx), Math.abs(dz)) != r) continue;
+                            int bx = pbx + dx;
+                            int bz = pbz + dz;
+                            if (stage5Decorator.isColumnSubmitted(bx, bz)) continue;
+                            if (stage5Decorator.scheduleColumnReadback(
+                                    sl, bx, bz,
+                                    gpuNoiseExtractor.getNoiseSsboId(),
+                                    gpuBiomeExtractor.getBiomeSsboId(),
+                                    gpuBiomeExtractor.getLiveBiomeIndex(),
+                                    activeWorldSeed)) {
+                                scheduled++;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        long nowMs = System.currentTimeMillis();
+        for (int i = 0; i < 8; i++) {
+            var dec = stage5Decorator.pollCompleted();
+            if (dec == null) break;
+            long key = dec.brickKey();
+            int[] vox = dec.packedVoxels32k();
+            BrickState existing = octreeManager.getBrickState(key);
+            if (existing != null && existing.provenance.rank >= BrickProvenance.REAL_CACHED.rank) {
+                continue;
+            }
+            int slot = acquireOrEvictSlot(key);
+            if (slot < 0) break;
+
+            if (ramPyramidStore != null) {
+                ramPyramidStore.putBrick(key, vox);
+                int bx = dev.schniti.lodseedgen.lod.LodNodeKey.unpackX(key);
+                int by = dev.schniti.lodseedgen.lod.LodNodeKey.unpackY(key);
+                int bz = dev.schniti.lodseedgen.lod.LodNodeKey.unpackZ(key);
+                octreeManager.queueBottomUpMipRebuild(
+                        dev.schniti.lodseedgen.lod.LodNodeKey.pack(1, bx >> 1, by >> 1, bz >> 1));
+            }
+
+            int scratchSlot = 224 + (i & 7);
+            computePipeline.uploadCpuBrick(scratchSlot, vox);
+            octreeManager.promoteBrick(key, BrickProvenance.REAL_CACHED, config.generationEpoch);
+            BrickState st = octreeManager.getBrickState(key);
+            if (st != null) {
+                st.voxelSlot = slot;
+                st.firstPageTableIndex = slot * PAGES_PER_BRICK;
+                st.quadCount = 0;
+                st.fadeStartMs = nowMs;
+                brickMetaTable.uploadBrick(slot, st, true);
+                int quadBase = slot * UnifiedLodRenderer.MAX_QUADS_PER_BRICK;
+                computePipeline.dispatchGreedyMesh(
+                        scratchSlot, slot,
+                        quadAllocator.getQuadPoolSsboId(), brickMetaTable.getSsboId(),
+                        quadBase, UnifiedLodRenderer.MAX_QUADS_PER_BRICK);
             }
         }
     }
@@ -1681,6 +1779,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
         gpuBiomeExtractor.initGpuBuffer();
         ramPyramidStore = new dev.schniti.lodseedgen.storage.RamMipmapPyramidStore(
                 512, dev.schniti.lodseedgen.storage.RamMipmapPyramidStore.DEFAULT_R_RAM_CHUNKS);
+        stage5Decorator = new dev.schniti.lodseedgen.worldgen.Stage5FeatureDecorator();
         Minecraft mcNow = Minecraft.getInstance();
         if (mcNow != null && mcNow.getSingleplayerServer() != null) {
             var sl = mcNow.getSingleplayerServer().overworld();
@@ -1716,6 +1815,9 @@ public final class LodSeedGenClient implements ClientModInitializer {
             if (!computePipeline.recompileTerrainWithRouterGlsl(combinedGlsl)) {
                 gpuNoiseExtractor.extractAndUpload(serverLevel);
             } else {
+                if (stage5Decorator != null) {
+                    stage5Decorator.init(combinedGlsl);
+                }
                 int[] px = {120, 180, 240, 350, 500, 800};
                 int[] pz = {-125, -155, -180, -230, -300, -450};
                 StringBuilder gpuProbe = new StringBuilder();
@@ -1757,6 +1859,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
         if (gpuStructureExtractor != null) gpuStructureExtractor.close();
         if (gpuBiomeExtractor != null) gpuBiomeExtractor.close();
         if (ramPyramidStore != null) ramPyramidStore.close();
+        if (stage5Decorator != null) stage5Decorator.close();
         if (hiZCullingPipeline != null) hiZCullingPipeline.close();
         if (chunkHandoffMask != null) chunkHandoffMask.close();
         if (brickMetaTable != null) brickMetaTable.close();

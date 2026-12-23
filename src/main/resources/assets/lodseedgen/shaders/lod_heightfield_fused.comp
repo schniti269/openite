@@ -646,8 +646,8 @@ void main() {
         // Stage 4: Real Baked StructureStart Voxel Template GPU Rasterizer (exact walls, pitched roofs, windows & doors!)
         int numPieces = min(stampHeader.x, 2048);
         if (numPieces > 0 && uVoxelStep <= 4) {
-            int colWx = uBrickOrigin.x + int(cx) * uVoxelStep + (uVoxelStep >> 1);
-            int colWz = uBrickOrigin.z + int(cz) * uVoxelStep + (uVoxelStep >> 1);
+            int colWx = uBrickOrigin.x + int(x) * uVoxelStep + (uVoxelStep >> 1);
+            int colWz = uBrickOrigin.z + int(z) * uVoxelStep + (uVoxelStep >> 1);
             for (int si = 0; si < numPieces; si++) {
                 ivec4 os = pieces[si].originAndSize;
                 ivec4 vm = pieces[si].voxelMeta;
@@ -662,15 +662,15 @@ void main() {
                     uint sVox = packVoxel(sm, 0xF0u, 0u);
                     // Emit exposed faces of this real structure block (top + 4 sides when neighbor is air)
                     if (fetchBakedStructureMat(si, colWx, wy + uVoxelStep, colWz) == 0u)
-                        emitQuadFused(0u, 1u, 1u, uvec3(cx, uint(sly), cz), sVox, uQuadBaseOffset, uQuadCapacity);
+                        emitQuadFused(0u, 1u, 1u, uvec3(x, uint(sly), z), sVox, uQuadBaseOffset, uQuadCapacity);
                     if (fetchBakedStructureMat(si, colWx + uVoxelStep, wy, colWz) == 0u)
-                        emitQuadFused(2u, 1u, 1u, uvec3(cx, uint(sly), cz), sVox, uQuadBaseOffset, uQuadCapacity);
+                        emitQuadFused(2u, 1u, 1u, uvec3(x, uint(sly), z), sVox, uQuadBaseOffset, uQuadCapacity);
                     if (fetchBakedStructureMat(si, colWx - uVoxelStep, wy, colWz) == 0u)
-                        emitQuadFused(3u, 1u, 1u, uvec3(cx, uint(sly), cz), sVox, uQuadBaseOffset, uQuadCapacity);
+                        emitQuadFused(3u, 1u, 1u, uvec3(x, uint(sly), z), sVox, uQuadBaseOffset, uQuadCapacity);
                     if (fetchBakedStructureMat(si, colWx, wy, colWz + uVoxelStep) == 0u)
-                        emitQuadFused(4u, 1u, 1u, uvec3(cx, uint(sly), cz), sVox, uQuadBaseOffset, uQuadCapacity);
+                        emitQuadFused(4u, 1u, 1u, uvec3(x, uint(sly), z), sVox, uQuadBaseOffset, uQuadCapacity);
                     if (fetchBakedStructureMat(si, colWx, wy, colWz - uVoxelStep) == 0u)
-                        emitQuadFused(5u, 1u, 1u, uvec3(cx, uint(sly), cz), sVox, uQuadBaseOffset, uQuadCapacity);
+                        emitQuadFused(5u, 1u, 1u, uvec3(x, uint(sly), z), sVox, uQuadBaseOffset, uQuadCapacity);
                 }
             }
         }
