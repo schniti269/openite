@@ -3,24 +3,24 @@
 
 
 </p>
+<p align="left">
+  <img width="2816" height="352" alt="image" src="https://github.com/user-attachments/assets/99ebf565-dcea-41f7-9b7c-9f4a0deba57f" />
 
-
-<p align="center">
-  <img width="2816" height="352" alt="image" src="https://github.com/user-attachments/assets/c4a55bd0-ad77-48bf-9e37-bf34dd955a5e" />
-
-  <strong>15,000,000+ Chunks/Sec · 1,048,576-Block Horizons · 170+ FPS · Pure OpenGL 4.6 · Open Source</strong>
 </p>
+
 
 ---
 
 **Openite** compiles Minecraft's live `NoiseRouter` and `SurfaceRules` directly into **GLSL 460 compute shaders**, generating distant terrain straight from the world seed on your GPU—no pre-generating gigabytes of vanilla chunks, no closed-source JARs, no YouTuber-only gatekeeping, no CUDA or native DLLs, and full compatibility with **Iris Shaders** and **modded worldgen** (Tectonic, Terralith, datapacks, all dimensions).
 
 ---
+<p align="center">
+  <img width="2816" height="352" alt="image" src="https://github.com/user-attachments/assets/c4a55bd0-ad77-48bf-9e37-bf34dd955a5e" />
 
-<p align="left">
-  <img width="2816" height="352" alt="image" src="https://github.com/user-attachments/assets/99ebf565-dcea-41f7-9b7c-9f4a0deba57f" />
-
+  <strong>15,000,000+ Chunks/Sec · 1,048,576-Block Horizons · 170+ FPS · Pure OpenGL 4.6 · Open Source</strong>
 </p>
+
+
 
 - **15,000,000+ Chunks/Sec on a Laptop GPU:** Single-dispatch SM-shared GLSL 460 compute shaders hit **1.33M ch/s at LOD 0 (`1×1`)**, **3.27M ch/s at LOD 1 (`2×2`)**, and **16.4M ch/s at LOD 2 (`4×4`)** on an RTX 4070 Laptop GPU (`GL_TIME_ELAPSED` hardware-verified).
 - **1,048,576-Block View Distance at 173 FPS:** Renders out to 65,536 chunks in **0.09 ms** LOD draw time while staying strictly under a **2,200 MB VRAM budget** (safe for 8 GB GPUs with Photon shaders enabled).
