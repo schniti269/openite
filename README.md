@@ -87,10 +87,6 @@ Every tree and surface feature placed by Stage 5 (`LOD 0`) pools directly into `
 
 ---
 
-<p align="left">
-  <img src="docs/assets/header_benchmarks.png" alt="Verified Benchmarks" height="44" />
-</p>
-
 Tested on **NVIDIA RTX 4070 Laptop GPU (8 GB)**, **Minecraft 26.2**, **Sodium 0.9.2**, **Iris 1.11.4 (Photon v1.4)**, **Tectonic 3.0.28**:
 
 | Metric | Measured Result |
@@ -104,10 +100,6 @@ Tested on **NVIDIA RTX 4070 Laptop GPU (8 GB)**, **Minecraft 26.2**, **Sodium 0.
 Full benchmark history, clinical semantic negative-image strips (`-PsemanticBench=true`), and experiment logs live in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md), and [`docs/EXPERIMENTS.md`](docs/EXPERIMENTS.md).
 
 ---
-
-<p align="left">
-  <img src="docs/assets/header_compatibility.png" alt="Compatibility & Requirements" height="44" />
-</p>
 
 - **Minecraft:** `26.2` (OpenGL backend)
 - **Mod Loader:** Fabric Loader `>= 0.20.1` + Fabric API
