@@ -636,11 +636,13 @@ void main() {
                     if (snowyTree && ly + 4 < 32) {
                         emitBoxClamped(lxTree, ly + 4, lzTree, 1, 1, 1, snowCapVox, uQuadBaseOffset, uQuadCapacity);
                     }
-                } else {
+                } else if (uVoxelStep <= 32) {
                     uint impH = (uVoxelStep == 4) ? 2u : 1u;
                     if (ly + int(impH) + 1 >= 32) continue;
                     emitQuadFusedFlags(2u, 1u, impH, uvec3(cx, uint(ly + 1), cz), leafVox, 2u, uQuadBaseOffset, uQuadCapacity);
                     emitQuadFusedFlags(4u, 1u, impH, uvec3(cx, uint(ly + 1), cz), leafVox, 2u, uQuadBaseOffset, uQuadCapacity);
+                    // Top canopy cap so distant forests stay rich & unmistakably forested from aerial angles out to ~64 km
+                    emitQuadFused(0u, 1u, 1u, uvec3(cx, uint(ly + int(impH)), cz), snowyTree ? snowCapVox : leafVox, uQuadBaseOffset, uQuadCapacity);
                 }
             }
         }

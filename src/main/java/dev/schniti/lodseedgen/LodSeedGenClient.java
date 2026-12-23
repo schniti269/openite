@@ -1517,6 +1517,7 @@ public final class LodSeedGenClient implements ClientModInitializer {
         var p = client.player;
         if (p == null) return;
         demoClipTick++;
+        client.options.pauseOnLostFocus = false;
         p.setNoGravity(true);
         p.setDeltaMovement(0.0, 0.0, 0.0);
         showHud = false;
@@ -1525,11 +1526,12 @@ public final class LodSeedGenClient implements ClientModInitializer {
         // are pre-loaded 100% cleanly before frame 0, with zero partial chunk strips.
         client.options.renderDistance().set(6);
 
-        // Pan smoothly during the entire 100-tick warmup (yaw 80 -> 100) so Photon's temporal sky buffer
-        // flushes completely to spotless blue sky before frame 0, then continue smoothly (100 -> 115.4).
-        float panYaw = (demoClipTick <= 100)
-                ? (80.0f + demoClipTick * 0.20f)
-                : (100.0f + Math.min(demoClipFrame, 110) * 0.14f);
+        // Phase A (ticks 1..80): pre-warm Stage-5 exact trees into Tier-B RAM out to 128c!
+        // Phase B (ticks 81..120): suppress LOD draw & pan yaw 80 -> 100 so Photon's temporal sky flushes 100% spotless!
+        // Phase C (tick 120): clear visible octree & record 100 smooth frames of the full 1M-block forested horizon resolving!
+        float panYaw = (demoClipTick <= 120)
+                ? (80.0f + Math.max(0, demoClipTick - 60) * 0.333f)
+                : (100.0f + Math.min(demoClipFrame, 100) * 0.16f);
         p.setPos(3200.0, 285.0, 1480.0);
         p.setYRot(panYaw);
         p.setXRot(16.0f);
@@ -1559,22 +1561,23 @@ public final class LodSeedGenClient implements ClientModInitializer {
             config.rMaxChunks = 65536;
             setDebugMode(0);
             dev.schniti.lodseedgen.render.IrisDhPipelineBridge.clearClinicalClipBox();
-            // Suppress LOD drawing during warmup so Photon sky history converges cleanly to pure sky
+            dev.schniti.lodseedgen.render.IrisDhPipelineBridge.setRenderSuppressedForReference(false);
+        }
+        if (demoClipTick == 81) {
             dev.schniti.lodseedgen.render.IrisDhPipelineBridge.setRenderSuppressedForReference(true);
         }
-        // At tick 100, foreground trees & Photon sky are 100% clean -> clear LOD pyramid and begin capture!
-        if (demoClipTick == 100) {
+        if (demoClipTick == 120) {
             octreeManager.clear();
             if (brickMetaTable != null) brickMetaTable.resetCount();
             octreeManager.setForceLod(-1);
             if (hiZCullingPipeline != null) hiZCullingPipeline.setForceLod(-1);
             dev.schniti.lodseedgen.render.IrisDhPipelineBridge.setRenderSuppressedForReference(false);
         }
-        if (demoClipTick >= 101 && demoClipFrame < 110 && pendingScreenshotName == null) {
+        if (demoClipTick >= 121 && demoClipFrame < 100 && pendingScreenshotName == null) {
             pendingScreenshotName = String.format("demo_frames/frame_%04d.png", demoClipFrame++);
         }
-        if (demoClipFrame >= 110 && pendingScreenshotName == null) {
-            LOGGER.info("[Openite-DemoClip] Captured 110 clean cinematic frames -> run/demo_frames/");
+        if (demoClipFrame >= 100 && pendingScreenshotName == null) {
+            LOGGER.info("[Openite-DemoClip] Captured 100 clean cinematic frames -> run/demo_frames/");
             showHud = true;
             client.stop();
         }
