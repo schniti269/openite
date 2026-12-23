@@ -18,7 +18,8 @@
 ---
 
 <p align="left">
-  <img src="docs/assets/header_performance.png" alt="15M+ Chunks/Sec GPU Performance" height="44" />
+  <img width="2816" height="352" alt="image" src="https://github.com/user-attachments/assets/99ebf565-dcea-41f7-9b7c-9f4a0deba57f" />
+
 </p>
 
 - **15,000,000+ Chunks/Sec on a Laptop GPU:** Single-dispatch SM-shared GLSL 460 compute shaders hit **1.33M ch/s at LOD 0 (`1×1`)**, **3.27M ch/s at LOD 1 (`2×2`)**, and **16.4M ch/s at LOD 2 (`4×4`)** on an RTX 4070 Laptop GPU (`GL_TIME_ELAPSED` hardware-verified).
